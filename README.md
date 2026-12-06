@@ -1,6 +1,6 @@
 # simply_hook_executor
 
-See [GOALS.md](GOALS.md) for the mission, execution boundary, and network placement, and [.agents/skills/use-hook-executor/SKILL.md](.agents/skills/use-hook-executor/SKILL.md) for the agent skill.
+See [docs/INDEX.md](docs/INDEX.md) for the indexed documentation map, [docs/specs/GOALS.md](docs/specs/GOALS.md) for mission, execution boundary, and network placement, [docs/specs/FEATURES.md](docs/specs/FEATURES.md) for the STDD requirement catalog (`REQ-XXX`), and [.agents/skills/use-hook-executor/SKILL.md](.agents/skills/use-hook-executor/SKILL.md) for the operator & agent skill.
 
 Simply efficient. A secure hook execution daemon.
 
@@ -484,9 +484,14 @@ Beyond the behavioural suites, two files check things the others structurally ca
   separate decisions. It distinguishes the `CASCADE` edges from the `SET NULL` ones, because deleting
   a key must remove its grants while leaving its audit trail standing.
 
-See `AGENT.MD` for the full architectural/security ruleset this project is built and audited
-against, `FILE_MAP.MD` for the file-by-file map, `SCHEMA.MD` for the database schema, and
-`AGENT_NOTES.MD` for the running worklog.
+See [AGENT.MD](AGENT.MD) for the full architectural/security ruleset this project is built and audited
+against, [docs/INDEX.md](docs/INDEX.md) for the complete role-oriented documentation map, [docs/architecture/FILE_MAP.MD](docs/architecture/FILE_MAP.MD) for the file-by-file map, [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) for the database schema, and [docs/contracts/RBAC_MODEL.md](docs/contracts/RBAC_MODEL.md) for the normative RBAC specification.
+
+## Last Update
+
+- Adopted STDD v1.3.0 (`docs/specs/FEATURES.md` `REQ-001`..`REQ-015`, `docs/contracts/UI_CONTRACT.md`, `tests_blackbox/` API + Chromium CDP browser suite, `scripts/verify_req_traceability.sh`, and multi-stage CI).
+- Normalized documentation layout under `docs/` indexed by `docs/INDEX.md` (with `AGENT.MD` and `README.md` as the sole root Markdown files and zero working/scratch `.md` files in Git).
+- Updated Admin WebUI to Breeze Dark parity (`.identity-pill` header badge, opacity-only `fadeIn`, `#383e45`/`#565b63` login card & modal surfaces) and updated `Cargo.lock` (`curve25519-dalek` `5.1.0`, `pin-project-lite` `0.2.19`) for zero-ignore `cargo audit --deny warnings`.
 
 ## License
 

@@ -57,7 +57,7 @@ if [[ "$(basename "$PWD")" != "simply_hook_executor" ]]; then
   echo "       Current directory: $PWD" >&2
   exit 1
 fi
-for marker in Cargo.toml AGENT.MD RBAC_MODEL.md src/main.rs scripts/verify_convergence.sh; do
+for marker in Cargo.toml AGENT.MD docs/contracts/RBAC_MODEL.md src/main.rs scripts/verify_convergence.sh; do
   if [[ ! -e "$marker" ]]; then
     echo "ERROR: '$PWD' is named simply_hook_executor but is not this repository." >&2
     echo "       Expected to find '$marker' and did not." >&2
@@ -554,7 +554,11 @@ echo
 # comparisons above there is no formatting here that may legitimately differ. A stray reflow is a
 # real divergence in a document whose entire job is to be the same text twice.
 rbac_model_identity() {
-    local ours="$REPO_ROOT/RBAC_MODEL.md" theirs="$PEER_ROOT/RBAC_MODEL.md"
+    local ours="$REPO_ROOT/docs/contracts/RBAC_MODEL.md"
+    local theirs="$PEER_ROOT/docs/contracts/RBAC_MODEL.md"
+    if [ ! -f "$theirs" ] && [ -f "$PEER_ROOT/RBAC_MODEL.md" ]; then
+        theirs="$PEER_ROOT/RBAC_MODEL.md"
+    fi
 
     if [ ! -f "$ours" ]; then
         echo "${RED}[DRIFT]${RESET} ${BOLD}Canonical RBAC model${RESET}"
@@ -718,11 +722,11 @@ fi
 
 if [ "$DRIFT" -gt 0 ]; then
     echo "${RED}${BOLD}Drift detected.${RESET}"
-    echo "Reconcile it, or — if intentional — record it in the Convergence Parity Check"
-    echo "section of AGENT_NOTES.MD and add its fingerprint to this script."
+    echo "Reconcile it, or — if intentional — record it in the off-repo convergence scratch notes"
+    echo "and add its fingerprint to this script."
     exit 1
 fi
 
 echo "${GREEN}${BOLD}Converged.${RESET}"
-[ "$KNOWN" -gt 0 ] && echo "${DIM}($KNOWN accepted divergence(s) — see AGENT_NOTES.MD)${RESET}"
+[ "$KNOWN" -gt 0 ] && echo "${DIM}($KNOWN accepted divergence(s))${RESET}"
 exit 0

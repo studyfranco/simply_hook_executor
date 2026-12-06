@@ -10,10 +10,7 @@ Each entry states three things:
 - **Rationale** — why this code lives here rather than somewhere else. Where a boundary was decided
   by measurement rather than taste, the measurement is named.
 
-Companion documents: `AGENT.MD` (architectural rules), `SCHEMA.MD` (database), `AGENT_NOTES.MD`
-(worklog and audits), `RBAC_MODEL.md` (normative authorization spec, read-only),
-`SECURITY_COMPARISON_REPORT.md` and `STRUCTURAL_CONVERGENCE_REPORT.md` (peer parity vs
-`simply_ip_vault`).
+Companion documents: [AGENT.MD](../../AGENT.MD) (architectural rules), [docs/INDEX.md](../INDEX.md) (document index), [docs/contracts/SCHEMA.MD](../contracts/SCHEMA.MD) (database), [docs/contracts/RBAC_MODEL.md](../contracts/RBAC_MODEL.md) (normative authorization spec, read-only), [docs/contracts/UI_CONTRACT.md](../contracts/UI_CONTRACT.md) (frontend contract), and [docs/specs/FEATURES.md](../specs/FEATURES.md) (`REQ-XXX` specs).
 
 ## Coverage
 
@@ -32,16 +29,16 @@ To re-verify after adding a file — all three commands print nothing when cover
 
 ```bash
 # 1. Crate-root and API modules, documented as `### `src/…`` headings
-diff <(grep -oE '^### `src/[a-z_0-9/]+\.rs`' FILE_MAP.MD | tr -d '#` ' | sort) \
+diff <(grep -oE '^### `src/[a-z_0-9/]+\.rs`' docs/architecture/FILE_MAP.MD | tr -d '#` ' | sort) \
      <(find src -maxdepth 2 -name '*.rs' \
             -not -path 'src/entities/*' -not -path 'src/migration/*' | sort)
 
 # 2. Entities, documented by basename in a table
-comm -13 <(grep -oE '`[a-z_0-9]+\.rs`' FILE_MAP.MD | tr -d '`' | sort -u) \
+comm -13 <(grep -oE '`[a-z_0-9]+\.rs`' docs/architecture/FILE_MAP.MD | tr -d '`' | sort -u) \
          <(ls src/entities | sort)
 
 # 3. Migrations, documented by name *without* the .rs suffix
-comm -13 <(grep -oE '`m[0-9]{8}_[0-9]{6}_[a-z_0-9]+`' FILE_MAP.MD | tr -d '`' | sort -u) \
+comm -13 <(grep -oE '`m[0-9]{8}_[0-9]{6}_[a-z_0-9]+`' docs/architecture/FILE_MAP.MD | tr -d '`' | sort -u) \
          <(ls src/migration | grep '^m20' | sed 's/\.rs$//' | sort)
 ```
 
@@ -424,7 +421,7 @@ execution is also the first time its target's host key is seen.
 ## `src/api/` — the HTTP layer
 
 Split from a single 3,847-line file. The layout was chosen by measuring which private helpers cross
-domain boundaries (17 do); the full audit and rationale are in `AGENT_NOTES.MD`.
+domain boundaries (17 do); architectural rationale is summarized in `AGENT.MD`.
 
 `ConflictWithDetails { message, details }` is the one variant that contributes fields beyond `error`:
 an object `details` is **merged into** the envelope, producing `{"error":…, "subtree":[…],
@@ -874,7 +871,7 @@ cannot tell whether `main` actually honours it.
 
 | Gate | Size | Covers | Cannot cover |
 | :--- | :--- | :--- | :--- |
-| `cargo test` | **363** across 9 binaries, **2 ignored** | Handler logic through the real router (`oneshot`, no port), RBAC compliance, schema/referential integrity, health probes, source hygiene, request races, SSH command construction/shell-quoting | Anything about the process: argv, signals, exit codes, real spawned children, and (for SSH specifically) anything needing a live SSH server — there is no mock/loopback `sshd` in this suite; see `AGENT_NOTES.MD` |
+| `cargo test` | Full unit, integration, compliance, referential & hygiene binaries | Handler logic through the real router (`oneshot`, no port), RBAC compliance, schema/referential integrity, health probes, source hygiene, request races, SSH command construction/shell-quoting | Anything about the process: argv, signals, exit codes, real spawned children, and (for SSH specifically) anything needing a live SSH server (no mock/loopback `sshd` in unit/integration tests) |
 | `cargo test -- --ignored` | **2** | The two tests needing a host tool — `sudo` and `setsid(1)`. They **assert** their precondition rather than skipping, so a host without the tool fails loudly instead of reporting a pass over nothing | Nothing else; it is a deliberate opt-in set |
 | `scripts/test_e2e.sh` | **958 checks**, 47 sections | The live daemon over HTTP: hook lifecycle, parameter contracts, real script execution, the RBAC matrix, HMAC signing, timeouts and `killpg`, startup refusals, the §42–§46 robustness set, and the §47 error-envelope contract | Anything needing a second host, a real proxy, or a non-SQLite backend |
 | `scripts/verify_convergence.sh` | 19 checks (18 converged, 1 accepted divergence) | Behavioural drift against `example/simply_ip_vault` — three byte-identical functions, shared constants, and `RBAC_MODEL.md` identity | Anything the peer does not also implement |

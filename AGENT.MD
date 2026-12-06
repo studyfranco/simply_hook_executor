@@ -1,6 +1,6 @@
 # Simply Hook Executor - AI Agent Context & Directives
 
-See [GOALS.md](GOALS.md) for the mission, execution boundary, and network placement, and [.agents/skills/use-hook-executor/SKILL.md](.agents/skills/use-hook-executor/SKILL.md) for the operator & agent skill.
+See [docs/INDEX.md](docs/INDEX.md) for the documentation index, [docs/specs/GOALS.md](docs/specs/GOALS.md) for the mission, execution boundary, and network placement, [docs/specs/FEATURES.md](docs/specs/FEATURES.md) for the STDD `REQ-XXX` catalog, and [.agents/skills/use-hook-executor/SKILL.md](.agents/skills/use-hook-executor/SKILL.md) for the operator & agent skill.
 
 Hello AI Agent! You are assisting with the development of `simply_hook_executor`. Read and strictly adhere to these guidelines before inspecting or writing any code.
 
@@ -8,11 +8,13 @@ Hello AI Agent! You are assisting with the development of `simply_hook_executor`
 
 ## 📄 Document & Context Hierarchy
 
-To keep this context clean and modular, responsibilities are split across three files:
-1. **`AGENT.MD`** *(This file)*: Core architectural rules, security constraints, process execution rules, and testing directives.
-2. **`SCHEMA.MD`**: Official Database Schema, SeaORM Entity relations, M:N RBAC definitions, and Enum specifications.
-3. **`AGENT_NOTES.MD`**: Agent worklog. You MUST update this file with architectural decisions, progress notes, or pending tasks after completing significant modifications.
-4. **`example/`**: Live clones of this service's **sibling projects** — real services, not sample code. They are the ecosystem's reference points for security posture, architecture and testing strategy. **Read [The `example/` Directory](#-the-example-directory--sibling-projects-as-live-references) before reading anything in here, and synchronize first.**
+Only `README.md` and `AGENT.MD` live at the repository root. All durable project documentation lives under `docs/` and is indexed by **`docs/INDEX.md`**:
+1. **`docs/INDEX.md`**: Role-oriented index linking every durable document in the repository.
+2. **`AGENT.MD`** *(This file)*: Core architectural rules, security constraints, process execution rules, and testing directives.
+3. **`docs/specs/GOALS.md`** & **`docs/specs/FEATURES.md`**: System goals, network boundaries, and STDD `REQ-001`..`REQ-015` specs with Gherkin scenarios.
+4. **`docs/contracts/`**: `API_REFERENCE.md`, `SCHEMA.MD`, `RBAC_MODEL.md`, and `UI_CONTRACT.md`.
+5. **Zero working `.md` files in Git**: Session notes, audit/benchmark/comparison/plan reports must NEVER be written or committed in Git — store them off-repo in session scratch/artifacts only.
+6. **`example/`**: Live clones of this service's **sibling projects** — real services, not sample code. They are the ecosystem's reference points for security posture, architecture and testing strategy. **Read [The `example/` Directory](#-the-example-directory--sibling-projects-as-live-references) before reading anything in here, and synchronize first.**
 
 ---
 
@@ -79,7 +81,7 @@ They are what `scripts/verify_convergence.sh` compares against and what every co
 git -C example/<peer_repo> pull
 ```
 
-for every peer present, and **record the outcome** — `Already up to date.` or the revision range — in `AGENT_NOTES.MD` alongside the report it supports.
+for every peer present, and **record the outcome** — `Already up to date.` or the revision range — in off-repo session scratch/artifacts alongside any analysis report it supports (never commit working Markdown reports in Git).
 
 ### Why this is mandatory rather than advisory
 
@@ -141,7 +143,7 @@ That automation does **not** discharge the directive above. The script syncs onl
 
 ### 0. Module Layout
 
-`src/api/` is split by domain, with two modules whose existence was decided by measuring coupling rather than by taste (the audit is in `AGENT_NOTES.MD`):
+`src/api/` is split by domain, with two modules whose existence was decided by measuring coupling rather than by taste (archived off-repo from earlier design notes):
 
 | Module | Holds | Rule |
 | :--- | :--- | :--- |

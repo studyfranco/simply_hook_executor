@@ -7,12 +7,12 @@ on:
     branches: [ "master" ]
 
 jobs:
-  test:
-    name: Run tests and audits
+  quality-and-traceability:
+    name: Stage 1 & 2 - Format, Lint, Audit, Traceability
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -22,5 +22,61 @@ jobs:
       - name: Install cargo-audit
         run: which cargo-audit || cargo install cargo-audit --locked
 
-      - name: Check pre-push checks (including cargo audit --deny warnings)
+      - name: Check formatting and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Dependency audit and retired-crate guard
+        run: |
+          cargo audit --deny warnings
+          ! cargo tree -i chrono >/dev/null 2>&1
+
+      - name: Black-box Python syntax and STDD REQ traceability check
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+          ./scripts/verify_req_traceability.sh
+
+  unit-and-integration:
+    name: Stage 2 - Unit, Integration, RBAC Compliance & Source Hygiene
+    runs-on: ubuntu-latest
+    needs: quality-and-traceability
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+
+      - name: Run full Rust gate
         run: ./scripts/pre_push.sh
+
+  blackbox-and-ui:
+    name: Stage 3 & 4 - Black-Box API, Headless Chromium UI & E2E
+    runs-on: ubuntu-latest
+    needs: unit-and-integration
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install runtime verification tools (Chromium & jq)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
+          sudo apt-get install -y --no-install-recommends jq
+
+      - name: Run STDD black-box API and headless UI suite
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py --build
+
+      - name: Run live HTTP E2E suite
+        run: |
+          ./scripts/test_e2e.sh

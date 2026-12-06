@@ -51,7 +51,7 @@ if [[ "$(basename "$PWD")" != "simply_hook_executor" ]]; then
   echo "       Current directory: $PWD" >&2
   exit 1
 fi
-for marker in Cargo.toml AGENT.MD RBAC_MODEL.md src/main.rs scripts/test_e2e.sh; do
+for marker in Cargo.toml AGENT.MD docs/contracts/RBAC_MODEL.md src/main.rs scripts/test_e2e.sh; do
   if [[ ! -e "$marker" ]]; then
     echo "ERROR: '$PWD' is named simply_hook_executor but is not this repository." >&2
     echo "       Expected to find '$marker' and did not." >&2

@@ -42,4 +42,4 @@ the server and the script.
   for example at `https://hooks.example.com`. The host SSH gateway and internal sibling traffic
   use `isolate`.
 
-See [.agents/skills/use-hook-executor/SKILL.md](.agents/skills/use-hook-executor/SKILL.md) for the operational agent skill.
+See [.agents/skills/use-hook-executor/SKILL.md](../../.agents/skills/use-hook-executor/SKILL.md) for the operational agent skill.

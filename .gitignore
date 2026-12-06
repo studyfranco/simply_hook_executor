@@ -3,3 +3,5 @@ target/*
 *.db-journal
 .claude/*
 example/*
+__pycache__/
+*.pyc

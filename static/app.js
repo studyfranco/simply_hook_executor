@@ -917,8 +917,19 @@ class HookExecutorClient {
         const tier = p.is_master ? 'master' : (p.can_manage_keys ? 'parent' : 'daughter');
         const banner = document.getElementById('current-key-tier');
         if (banner) {
-            banner.className = `badge badge-tier badge-tier-${tier}`;
-            banner.textContent = tier.toUpperCase();
+            banner.className = `identity-pill identity-pill-${tier}`;
+            const dot = document.createElement('span');
+            dot.className = 'identity-pill-dot';
+            const tierLabel = document.createElement('span');
+            tierLabel.textContent = tier.toUpperCase();
+            const children = [dot, tierLabel];
+            if (p.name) {
+                const nameEl = document.createElement('span');
+                nameEl.className = 'identity-pill-name';
+                nameEl.textContent = p.name;
+                children.push(nameEl);
+            }
+            banner.replaceChildren(...children);
             banner.title = {
                 master: 'The Master key: full access, unique, and pinned at startup.',
                 parent: 'A Parent key: may create Daughter keys, but cannot grant global scopes (R4).',

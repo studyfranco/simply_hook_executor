@@ -106,8 +106,8 @@ body {
 }
 
 .login-card {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
+    background-color: #383e45;
+    border: 1px solid #565b63;
     border-radius: var(--radius-lg);
     padding: 2.5rem 2rem;
     margin: auto;
@@ -250,11 +250,9 @@ body {
 @keyframes fadeIn {
     from {
         opacity: 0;
-        transform: translateY(6px);
     }
     to {
         opacity: 1;
-        transform: translateY(0);
     }
 }
 
@@ -1262,7 +1260,7 @@ body {
     width: 100%;
     max-width: min(clamp(560px, 46vw, 860px), calc(100vw - 2rem));
     background-color: #383e45;
-    border-color: #565b63;
+    border: 1px solid #565b63;
     box-shadow: var(--shadow-lg);
     animation: fadeIn var(--transition-slow);
 }
@@ -1613,6 +1611,18 @@ input[type="checkbox"]:indeterminate::after {
     background-color: rgba(28, 220, 154, 0.15);
     color: var(--accent);
     border-color: rgba(28, 220, 154, 0.35);
+}
+
+.identity-pill-parent {
+    background-color: rgba(61, 174, 233, 0.15);
+    color: var(--highlight);
+    border-color: rgba(61, 174, 233, 0.35);
+}
+
+.identity-pill-daughter {
+    background-color: rgba(161, 169, 177, 0.12);
+    color: var(--text-muted);
+    border-color: rgba(161, 169, 177, 0.3);
 }
 
 .identity-pill-dot {
