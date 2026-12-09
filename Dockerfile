@@ -4,7 +4,7 @@ FROM rust:slim AS builder
 WORKDIR /app
 
 # Copy the source code
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml ./
 COPY vendor vendor
 COPY src src
 COPY static static
@@ -16,7 +16,7 @@ RUN set -x \
     && rm -rf /var/cache/* /var/lib/apt/lists/* /var/log/* /var/tmp/* /tmp/*
 
 # Build the release binary
-RUN cargo build --locked --release
+RUN cargo build --release
 
 # Runtime stage
 FROM ghcr.io/studyfranco/docker-baseimages-debian:testing

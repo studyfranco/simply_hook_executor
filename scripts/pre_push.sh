@@ -8,7 +8,7 @@ cargo clippy --version
 
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test --locked | awk '
+cargo test | awk '
     { print }
     /^test result: / {
         summaries++
@@ -23,6 +23,7 @@ cargo test --locked | awk '
         }
     }
 '
+[ -f Cargo.lock ] || cargo generate-lockfile --quiet
 cargo audit --deny warnings
 ! cargo tree -i chrono >/dev/null 2>&1
 bash -n scripts/test_e2e.sh

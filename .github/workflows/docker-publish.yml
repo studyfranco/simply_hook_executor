@@ -35,7 +35,9 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Security audit
-        run: cargo audit --deny warnings
+        run: |
+          cargo generate-lockfile --quiet
+          cargo audit --deny warnings
 
       - name: Run workspace tests
         run: cargo test --workspace --verbose

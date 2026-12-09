@@ -29,6 +29,7 @@ jobs:
 
       - name: Dependency audit and retired-crate guard
         run: |
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           cargo audit --deny warnings
           ! cargo tree -i chrono >/dev/null 2>&1
 
@@ -73,9 +74,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
           sudo apt-get install -y --no-install-recommends jq
 
+      - name: Build binary
+        run: cargo build
+
       - name: Run STDD black-box API and headless UI suite
         run: |
-          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py --build
+          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py
 
       - name: Run live HTTP E2E suite
         run: |
