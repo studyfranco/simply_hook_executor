@@ -488,7 +488,7 @@ See [AGENT.MD](AGENT.MD) for the full architectural/security ruleset this projec
 against, [docs/INDEX.md](docs/INDEX.md) for the complete role-oriented documentation map, [docs/architecture/FILE_MAP.MD](docs/architecture/FILE_MAP.MD) for the file-by-file map, [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) for the database schema, and [docs/contracts/RBAC_MODEL.md](docs/contracts/RBAC_MODEL.md) for the normative RBAC specification.
 
 ## Last Update
-
+2026-12-15
 - Adopted STDD v1.3.0 (`docs/specs/FEATURES.md` `REQ-001`..`REQ-015`, `docs/contracts/UI_CONTRACT.md`, `tests_blackbox/` API + Chromium CDP browser suite, `scripts/verify_req_traceability.sh`, and multi-stage CI).
 - Normalized documentation layout under `docs/` indexed by `docs/INDEX.md` (with `AGENT.MD` and `README.md` as the sole root Markdown files and zero working/scratch `.md` files in Git).
 - Updated Admin WebUI to Breeze Dark parity (`.identity-pill` header badge, opacity-only `fadeIn`, `#383e45`/`#565b63` login card & modal surfaces) and updated `Cargo.lock` (`curve25519-dalek` `5.1.0`, `pin-project-lite` `0.2.19`) for zero-ignore `cargo audit --deny warnings`.
