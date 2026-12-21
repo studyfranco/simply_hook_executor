@@ -28,6 +28,9 @@ from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = REPO_ROOT / "target" / "debug" / "simply_hook_executor"
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_SHARED_TS_LOCK = threading.Lock()
+_SHARED_TS_CURSORS: dict[tuple[str, str, str, str, bytes], int] = {}
 
 
 def req(*req_ids: str) -> Callable[[Any], Any]:
@@ -89,9 +92,20 @@ class CanonicalClient:
         if timestamp is not None:
             ts = timestamp
         else:
-            now = int(time.time())
-            next_ts = max(now, self._last_ts + 1)
-            self._last_ts = next_ts
+            body_hash = hashlib.sha256(raw_body).digest()
+            cursor_key = (
+                self.base_url,
+                self.api_key,
+                method.upper(),
+                path_and_query,
+                body_hash,
+            )
+            with _SHARED_TS_LOCK:
+                base_ts = int(time.time()) - 120
+                prev = _SHARED_TS_CURSORS.get(cursor_key, 0)
+                next_ts = max(base_ts, prev + 1)
+                _SHARED_TS_CURSORS[cursor_key] = next_ts
+                self._last_ts = next_ts
             ts = str(next_ts)
         msg = f"{method.upper()}\n{path_and_query}\n{ts}\n".encode("utf-8") + raw_body
         digest = hmac.new(self.signing_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
@@ -132,7 +146,7 @@ class CanonicalClient:
             method=method.upper(),
         )
         try:
-            with urllib.request.urlopen(req_obj, timeout=timeout) as resp:
+            with _DIRECT_OPENER.open(req_obj, timeout=timeout) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as err:
             return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
@@ -228,6 +242,7 @@ class HookExecutorDaemon:
 
         secret_re = re.compile(r"Signing secret\s*:\s*([0-9a-f]+)")
         deadline = time.monotonic() + 20.0
+        last_ready_err: OSError | None = None
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 raise RuntimeError(
@@ -240,14 +255,15 @@ class HookExecutorDaemon:
                     self.master_signing_secret = m.group(1)
             if self.master_signing_secret:
                 try:
-                    with urllib.request.urlopen(f"{self.base_url}/ready", timeout=1.0) as resp:
+                    with _DIRECT_OPENER.open(f"{self.base_url}/ready", timeout=1.0) as resp:
                         if resp.status == 200:
                             return
-                except OSError:
-                    pass
+                except OSError as exc:
+                    last_ready_err = exc
             time.sleep(0.1)
         raise RuntimeError(
-            "Timed out waiting for simply_hook_executor readiness & master signing secret:\n"
+            "Timed out waiting for simply_hook_executor readiness & master signing secret "
+            f"(last_ready_err={last_ready_err!r}):\n"
             + "\n".join(self.log_lines[-30:])
         )
 

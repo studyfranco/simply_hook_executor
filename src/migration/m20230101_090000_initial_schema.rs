@@ -260,7 +260,7 @@ async fn create_hooks_and_parameters(manager: &SchemaManager<'_>) -> Result<(), 
                 .col(ColumnDef::new(Hooks::Id).uuid().not_null().primary_key())
                 .col(ColumnDef::new(Hooks::Name).string().not_null().unique_key())
                 .col(ColumnDef::new(Hooks::Description).text())
-                .col(ColumnDef::new(Hooks::ScriptPath).string().not_null())
+                .col(ColumnDef::new(Hooks::ScriptPath).text().not_null())
                 .col(
                     ColumnDef::new(Hooks::DefaultTimeoutSeconds)
                         .integer()

@@ -71,6 +71,38 @@ async fn liveness_reports_a_constant_document() {
     assert_eq!(response.string("status"), "ok");
     assert_eq!(response.string("service"), "simply_hook_executor");
 
+    // Defense-in-depth security headers are attached by the outer router middleware.
+    assert_eq!(
+        response
+            .headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        )
+    );
+    assert_eq!(
+        response
+            .headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        response
+            .headers
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        response
+            .headers
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+
     // Exactly two fields. Asserted as a count rather than by listing absences, so a field added
     // later — a version, a hostname, an uptime — trips this test and has to be justified rather
     // than arriving unnoticed on a public endpoint.

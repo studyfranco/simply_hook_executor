@@ -27,15 +27,19 @@
 //!
 //! § and R references throughout are to `RBAC_MODEL.md`, which is normative.
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect};
 use uuid::Uuid;
 
-use crate::entities::{api_key, api_key_hook_permission, execution, hook, prelude::*};
+use crate::entities::{
+    api_key, api_key_hook_permission, api_key_ssh_target_permission, execution, hook, prelude::*,
+    ssh_target,
+};
 use crate::error::AppError;
 
 use crate::executor;
 
 use super::keys::UpdateApiKeyPayload;
+use super::support::{select_col, select_cols};
 
 /// Narrows a hook query to live rows unless the caller asked for the trash and may see it.
 ///
@@ -313,36 +317,87 @@ pub(crate) async fn may_read_execution(
 /// by fetching every row and filtering in memory, which would page wrongly: a `LIMIT 50` applied
 /// before a visibility filter returns fewer than fifty visible rows and hides the rest behind an
 /// offset that never advances past them.
+/// Shared query for hooks owned by `key_id` or granted via a permission condition.
+async fn hook_ids_owned_or_permitted(
+    db: &sea_orm::DatabaseConnection,
+    key_id: Uuid,
+    perm_filter: Condition,
+) -> Result<Vec<Uuid>, AppError> {
+    let mut ids = select_cols::<hook::Entity, Uuid>(
+        db,
+        hook::Column::Id,
+        hook::Column::OwnerKeyId.eq(key_id),
+    )
+    .await?;
+
+    ids.extend(
+        select_cols::<api_key_hook_permission::Entity, Uuid>(
+            db,
+            api_key_hook_permission::Column::HookId,
+            Condition::all()
+                .add(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
+                .add(perm_filter),
+        )
+        .await?,
+    );
+
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Validates an optional `owner_key_id` reassignment (`RBAC_MODEL.md` §3: master-only).
+pub(crate) async fn resolve_requested_owner_key_id(
+    db: &sea_orm::DatabaseConnection,
+    caller: &api_key::Model,
+    requested: Option<Uuid>,
+    resource_desc: &str,
+) -> Result<Option<Uuid>, AppError> {
+    let Some(owner) = requested else {
+        return Ok(None);
+    };
+    if !caller.is_master {
+        tracing::warn!(
+            key = %caller.prefix,
+            resource = resource_desc,
+            "§3: non-master attempted to reassign resource ownership"
+        );
+        return Err(AppError::Forbidden(format!(
+            "Only master API keys can reassign {resource_desc} owner"
+        )));
+    }
+    // A dangling owner would put the resource permanently beyond §3's non-master path and make
+    // §6's inventory report an id that resolves to nothing.
+    if super::support::select_col::<ApiKey, Uuid>(
+        db,
+        api_key::Column::Id,
+        api_key::Column::Id.eq(owner),
+    )
+    .await?
+    .is_none()
+    {
+        return Err(AppError::InvalidInput(
+            "owner_key_id does not name an existing API key".to_owned(),
+        ));
+    }
+    Ok(Some(owner))
+}
+
+/// Hook ids whose execution history `key` may inspect directly (owned hooks plus hooks with
+/// `can_view_execution` or `can_manage`). Empty `Vec` for a key with neither ownership nor grants;
+/// callers running for a master key short-circuit before calling this.
 pub(crate) async fn execution_visible_hook_ids(
     db: &sea_orm::DatabaseConnection,
     key: &api_key::Model,
 ) -> Result<Vec<Uuid>, AppError> {
-    let owned: Vec<Uuid> = Hook::find()
-        .filter(hook::Column::OwnerKeyId.eq(key.id))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|h| h.id)
-        .collect();
-
-    let granted: Vec<Uuid> = ApiKeyHookPermission::find()
-        .filter(api_key_hook_permission::Column::ApiKeyId.eq(key.id))
-        .filter(
-            Condition::any()
-                .add(api_key_hook_permission::Column::CanViewExecution.eq(true))
-                .add(api_key_hook_permission::Column::CanManage.eq(true)),
-        )
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|p| p.hook_id)
-        .collect();
-
-    let mut ids = owned;
-    ids.extend(granted);
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
+    hook_ids_owned_or_permitted(
+        db,
+        key.id,
+        Condition::any()
+            .add(api_key_hook_permission::Column::CanViewExecution.eq(true))
+            .add(api_key_hook_permission::Column::CanManage.eq(true)),
+    )
+    .await
 }
 
 /// The set of hook ids the caller may see, or `None` for a master key (meaning "no restriction").
@@ -353,35 +408,20 @@ pub(crate) async fn visible_hook_ids(
     if key.is_master {
         return Ok(None);
     }
-    let mut ids: Vec<Uuid> = ApiKeyHookPermission::find()
-        .filter(api_key_hook_permission::Column::ApiKeyId.eq(key.id))
-        .filter(
+    // Owned hooks, whether or not a permission row exists — the listing form of the same rule
+    // [`guard_visibility`] applies to a single hook. Without this a key could edit a hook that
+    // never appeared in its own hook list.
+    Ok(Some(
+        hook_ids_owned_or_permitted(
+            db,
+            key.id,
             Condition::any()
                 .add(api_key_hook_permission::Column::CanExecute.eq(true))
                 .add(api_key_hook_permission::Column::CanManage.eq(true))
                 .add(api_key_hook_permission::Column::CanViewExecution.eq(true)),
         )
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|p| p.hook_id)
-        .collect();
-
-    // Owned hooks, whether or not a permission row exists — the listing form of the same rule
-    // [`guard_visibility`] applies to a single hook. Without this a key could edit a hook that
-    // never appeared in its own hook list.
-    ids.extend(
-        Hook::find()
-            .filter(hook::Column::OwnerKeyId.eq(key.id))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|h| h.id),
-    );
-
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(Some(ids))
+        .await?,
+    ))
 }
 
 /// Normalizes and validates a submitted `run_as_user`, enforcing the master-only guard.
@@ -622,23 +662,17 @@ pub(crate) fn guard_master_self_edit_is_bound_ips_only(
     // catching it here first gives the specific "bound_ips only" message rather than the generic
     // can_manage_keys one, which is the more useful answer for an attempt that was really about
     // editing the master's own record.
-    let other_fields: [(&str, bool); 5] = [
+    let requested = [
         ("name", payload.name.is_some()),
         ("max_concurrent_jobs", payload.max_concurrent_jobs.is_some()),
         ("can_manage_keys", payload.can_manage_keys.is_some()),
         ("can_manage_hooks", payload.can_manage_hooks.is_some()),
         ("can_manage_ssh", payload.can_manage_ssh.is_some()),
-    ];
-    let requested = other_fields
-        .into_iter()
-        .find(|(_, present)| *present)
-        .map(|(field, _)| field)
-        .or_else(|| {
-            payload
-                .canonical_template
-                .is_some()
-                .then_some("canonical_template")
-        });
+        ("canonical_template", payload.canonical_template.is_some()),
+    ]
+    .into_iter()
+    .find(|(_, present)| *present)
+    .map(|(field, _)| field);
 
     let Some(field) = requested else {
         return Ok(());
@@ -705,12 +739,15 @@ pub(crate) async fn manages_any_hook(
     db: &sea_orm::DatabaseConnection,
     key_id: Uuid,
 ) -> Result<bool, AppError> {
-    Ok(ApiKeyHookPermission::find()
-        .filter(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
-        .filter(api_key_hook_permission::Column::CanManage.eq(true))
-        .one(db)
-        .await?
-        .is_some())
+    Ok(select_col::<api_key_hook_permission::Entity, Uuid>(
+        db,
+        api_key_hook_permission::Column::Id,
+        Condition::all()
+            .add(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
+            .add(api_key_hook_permission::Column::CanManage.eq(true)),
+    )
+    .await?
+    .is_some())
 }
 
 /// Whether the caller has administrative *standing* on the permission routes at all, checked
@@ -998,32 +1035,41 @@ pub(crate) async fn guard_ssh_target_usage(
         return Ok(());
     }
 
-    let target = SshTarget::find_by_id(target_id)
+    let Some((target_name, owner_key_id)) = SshTarget::find_by_id(target_id)
+        .select_only()
+        .columns([ssh_target::Column::Name, ssh_target::Column::OwnerKeyId])
+        .into_tuple::<(String, Option<Uuid>)>()
         .one(db)
         .await?
-        .ok_or(AppError::NotFound)?;
+    else {
+        return Err(AppError::Forbidden(
+            "You do not have permission to use this SSH target in a hook".to_owned(),
+        ));
+    };
 
-    if target.owner_key_id == Some(key.id) {
+    if owner_key_id == Some(key.id) {
         return Ok(());
     }
 
-    let perm = ApiKeySshTargetPermission::find_by_id((key.id, target_id))
+    let can_use = ApiKeySshTargetPermission::find_by_id((key.id, target_id))
+        .select_only()
+        .column(api_key_ssh_target_permission::Column::CanUseInHook)
+        .into_tuple::<bool>()
         .one(db)
         .await?;
 
-    if perm.is_some_and(|p| p.can_use_in_hook) {
+    if can_use.is_some_and(|ok| ok) {
         return Ok(());
     }
 
     tracing::warn!(
         key = %key.prefix,
-        target = %target.name,
+        target = %target_name,
         "Blocked SSH target usage: key does not have permission to use target in a hook"
     );
-    Err(AppError::Forbidden(format!(
-        "You do not have permission to use SSH target '{}' in a hook",
-        target.name
-    )))
+    Err(AppError::Forbidden(
+        "You do not have permission to use this SSH target in a hook".to_owned(),
+    ))
 }
 
 #[cfg(test)]

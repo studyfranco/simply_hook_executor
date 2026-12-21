@@ -56,7 +56,7 @@ Stores authentication keys, global scopes, and network restrictions.
 | `signing_secret` | Text | NULLABLE | HMAC-SHA256 signing secret — see the storage model below. Returned in plaintext exactly once, in the `POST /api/keys` (or `/rotate`) response. `NULL` alongside a `NULL` `key_id`. |
 | `hmac_mode` | String | NOT NULL, DEFAULT `'CANONICAL_V1'` | Signature verification scheme. **`CANONICAL_V1` is the only value the column accepts** — `BODY_ONLY` was retired in `m20260819_141730`, superseded by `hooks.auth_mode = HMAC_ONLY` at the hook level, which serves the same third-party-sender use case keyless. Any row still holding the literal string `BODY_ONLY` from before that migration was rewritten to `CANONICAL_V1` as part of it. See the enumeration section below. **Fixed at creation, immutable thereafter** — absent from `UpdateApiKeyPayload` entirely, so naming it in an update is a `422` from `deny_unknown_fields` rather than a value that reaches this column again. Its only writers are `create_api_key` and `rotate_api_key` (which preserves the existing mode rather than resetting it). A key holding `can_manage_keys = true` MUST have this column `= 'CANONICAL_V1'`, enforced at both creation and update by `guard_canonical_v1_for_key_management`. |
 | `canonical_template` | Text | NULLABLE | Override of the `CANONICAL_V1` canonical string **this key's own signatures are verified against**. `NULL` means the service-wide default, `{method}\n{path}\n{timestamp}\n{body}`. Added in `m20260819_141730` as the replacement customization surface for the retired `BODY_ONLY` mode. **Mutable** — unlike `hmac_mode` — but never `NOT NULL` while `can_manage_keys = true`: `guard_canonical_v1_for_key_management` refuses either direction (granting the scope to an already-templated key, or templating an already-scoped one) with `400`. Distinct from `hooks.canonical_template` (per-hook, applies only to invocation routes and only for that specific hook); when both are set for one request, the hook's wins — see `AGENT.MD`'s HMAC Signature Protocol section. |
-| `bound_ips` | String | NOT NULL, DEFAULT `'0.0.0.0/0,::/0'` | Comma-separated CIDR ranges permitted to use this key. Enforced for **every** key including `is_master` (see below); an empty value means "unrestricted". The address compared against it is the TCP peer unless that peer is in `TRUSTED_PROXIES`. |
+| `bound_ips` | Text | NULLABLE, DEFAULT `'0.0.0.0/0,::/0'` | Comma-separated CIDR ranges permitted to use this key. Enforced for **every** key including `is_master` (see below); an empty value means "unrestricted". The address compared against it is the TCP peer unless that peer is in `TRUSTED_PROXIES`. |
 | `max_concurrent_jobs`| Integer | NOT NULL, DEFAULT `10` | Maximum simultaneous script executions allowed for this key. |
 | `is_master` | Boolean | NOT NULL, DEFAULT `false` | Bypasses all **RBAC** checks if `true`. It does **not** bypass the `bound_ips` network check, which is a transport boundary rather than a permission. **Not settable through any API endpoint** — it is absent from every request payload, and at most one row may carry it (see `master_marker` below). Its only writer is the boot-time bootstrap against an empty table. |
 | `master_marker` | Integer | **GENERATED**, NULLABLE, UNIQUE (`idx_api_keys_master_marker`) | `1` when `is_master`, `NULL` otherwise — the database-level guarantee that exactly one master exists (`RBAC_MODEL.md` §5). Absent from `api_key::Model` on purpose: SeaORM builds explicit column lists from the entity, so an undeclared column never appears in an `INSERT`, which is required since the engine rejects writes to a generated column. See the note below. |
@@ -218,8 +218,8 @@ Specifies parameters accepted or required by a hook.
 | `id` | UUID / String | PRIMARY KEY | Unique identifier for the parameter rule. |
 | `hook_id` | UUID / String | NOT NULL, FOREIGN KEY (`hooks.id` ON DELETE CASCADE) | Target hook. |
 | `param_key` | String | NOT NULL | Variable name (e.g., `target_address`, `group_name`). |
-| `description` | String | NULLABLE | Description of the parameter. |
-| `default_value` | String | NULLABLE | Default value used if parameter is omitted in request. |
+| `description` | Text | NULLABLE | Description of the parameter. |
+| `default_value` | Text | NULLABLE | Default value used if parameter is omitted in request. |
 | `is_required` | Boolean | NOT NULL, DEFAULT `true` | If `true` and no default exists, request fails if omitted. |
 | `created_at` | DateTime | NOT NULL | Creation timestamp (UTC). |
 
@@ -290,7 +290,7 @@ System-wide audit trail for configuration changes.
 | `client_ip` | String | NOT NULL | IP address of caller. |
 | `action` | String | NOT NULL | Action name (e.g. `HOOK_CREATE`, `KEY_ROTATE`). |
 | `target_resource`| String | NULLABLE | The affected entity's **human-readable name**, never a bare UUID — see the convention below. `NULL` for bulk operations with no single target. |
-| `details` | String | NULLABLE | Additional context, including any identifiers. |
+| `details` | Text | NULLABLE | Additional context, including any identifiers. |
 | `timestamp` | DateTime | NOT NULL | Event timestamp (UTC). |
 
 > **The three attribution columns are `NOT NULL`, and that is load-bearing.** `api_key_id` is

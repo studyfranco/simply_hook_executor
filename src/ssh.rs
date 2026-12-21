@@ -45,6 +45,20 @@ use crate::entities::{execution::ExecutionStatus, ssh_credential, ssh_target};
 use crate::error::AppError;
 use crate::executor::{CommandPlan, ExecutionOutcome, elapsed_ms};
 
+fn push_shell_quoted_parts(out: &mut String, parts: &[&str]) {
+    out.push('\'');
+    for part in parts {
+        let mut rest = *part;
+        while let Some(pos) = rest.find('\'') {
+            out.push_str(&rest[..pos]);
+            out.push_str("'\\''");
+            rest = &rest[pos + 1..];
+        }
+        out.push_str(rest);
+    }
+    out.push('\'');
+}
+
 /// Wraps `s` in single quotes, escaping any embedded single quote as `'\''` (close the quote, an
 /// escaped literal quote, reopen the quote) — the standard POSIX-shell-safe quoting idiom. The
 /// result is inert to the remote shell no matter what `s` contains: no character inside a
@@ -53,15 +67,7 @@ use crate::executor::{CommandPlan, ExecutionOutcome, elapsed_ms};
 #[must_use]
 pub fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
+    push_shell_quoted_parts(&mut out, &[s]);
     out
 }
 
@@ -73,14 +79,17 @@ pub fn shell_quote(s: &str) -> String {
 /// `plan.env`'s `BTreeMap` ordering also makes this output deterministic, which is incidental but
 /// convenient for testing.
 fn build_remote_command(plan: &CommandPlan) -> String {
-    let mut parts = Vec::with_capacity(1 + plan.env.len() + 1 + plan.args.len());
-    parts.push("env".to_owned());
+    let mut out = String::from("env ");
     for (key, value) in &plan.env {
-        parts.push(shell_quote(&format!("{key}={value}")));
+        push_shell_quoted_parts(&mut out, &[key, "=", value]);
+        out.push(' ');
     }
-    parts.push(shell_quote(&plan.program));
-    parts.extend(plan.args.iter().map(|a| shell_quote(a)));
-    parts.join(" ")
+    push_shell_quoted_parts(&mut out, &[&plan.program]);
+    for arg in &plan.args {
+        out.push(' ');
+        push_shell_quoted_parts(&mut out, &[arg]);
+    }
+    out
 }
 
 /// Everything [`run_remote_process`] needs to open one SSH connection: fully decrypted, fully
@@ -389,7 +398,7 @@ pub async fn fetch_host_key_fingerprint(
     let fingerprint = observed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .take();
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;

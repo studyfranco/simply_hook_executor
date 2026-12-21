@@ -29,13 +29,19 @@ use axum::{
 };
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    QueryOrder, sea_query::OnConflict,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, TransactionTrait,
+    sea_query::{Expr, OnConflict},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::entities::{api_key, api_key::HmacMode, api_key_hook_permission, hook, prelude::*};
+use crate::entities::{
+    api_key, api_key::HmacMode, api_key_hook_permission, hook, prelude::*, ssh_credential,
+    ssh_target,
+};
 use crate::error::AppError;
 use crate::extract::{OptionalStrictJson, StrictJson, StrictPath};
 use crate::middleware::ClientIp;
@@ -50,7 +56,8 @@ use super::guards::{
 };
 use super::support::{
     create_audit_log, describe_hmac_mode, format_reference, generate_random_key, hash_key,
-    mint_signing_pair, resolve_hook, validate_bound_ips, validate_concurrency,
+    mint_signing_pair, non_empty, resolve_hook, select_col, select_cols, soft_delete_hooks_where,
+    validate_bound_ips, validate_concurrency,
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -69,7 +76,7 @@ use super::support::{
 
 /// How much of a key another key is entitled to see (`RBAC_MODEL.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyVisibility {
+pub(super) enum KeyVisibility {
     /// **Own subtree.** "A parent sees its own key subtree in full, minus raw secrets — its
     /// daughters, their granted rights, and their bound IPs." Also covers the caller itself.
     Full,
@@ -91,18 +98,17 @@ enum KeyVisibility {
 async fn descendant_key_ids(
     db: &sea_orm::DatabaseConnection,
     root: Uuid,
-) -> Result<Vec<Uuid>, AppError> {
+) -> Result<std::collections::HashSet<Uuid>, AppError> {
     let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     let mut frontier = vec![root];
 
     while !frontier.is_empty() {
-        let children: Vec<Uuid> = ApiKey::find()
-            .filter(api_key::Column::ParentKeyId.is_in(frontier.clone()))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|k| k.id)
-            .collect();
+        let children = select_cols::<ApiKey, Uuid>(
+            db,
+            api_key::Column::Id,
+            api_key::Column::ParentKeyId.is_in(frontier),
+        )
+        .await?;
 
         frontier = children
             .into_iter()
@@ -110,7 +116,7 @@ async fn descendant_key_ids(
             .collect();
     }
 
-    Ok(seen.into_iter().collect())
+    Ok(seen)
 }
 
 /// The hooks this key holds a `can_manage` row on — the resources whose *other* holders it is
@@ -118,29 +124,31 @@ async fn descendant_key_ids(
 async fn managed_hook_ids(
     db: &sea_orm::DatabaseConnection,
     key_id: Uuid,
-) -> Result<Vec<Uuid>, AppError> {
-    Ok(ApiKeyHookPermission::find()
-        .filter(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
-        .filter(api_key_hook_permission::Column::CanManage.eq(true))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|p| p.hook_id)
-        .collect())
+) -> Result<std::collections::HashSet<Uuid>, AppError> {
+    Ok(select_cols::<ApiKeyHookPermission, Uuid>(
+        db,
+        api_key_hook_permission::Column::HookId,
+        Condition::all()
+            .add(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
+            .add(api_key_hook_permission::Column::CanManage.eq(true)),
+    )
+    .await?
+    .into_iter()
+    .collect())
 }
 
-/// How much of `target` the caller may see, or `None` for "not visible at all".
+/// How much of `target_id` the caller may see, or `None` for "not visible at all".
 ///
 /// `None` is the answer that has to be handled carefully by every caller: under §4's oracle
 /// discipline it must produce exactly what a nonexistent id produces, never a `403` that confirms
 /// the id is real.
-async fn key_visibility(
+pub(super) async fn key_visibility(
     db: &sea_orm::DatabaseConnection,
     caller: &api_key::Model,
-    target: &api_key::Model,
+    target_id: Uuid,
 ) -> Result<Option<KeyVisibility>, AppError> {
     // "Master: full visibility over all keys, resources, dispatch targets, and configuration."
-    if caller.is_master || caller.id == target.id {
+    if caller.is_master || caller.id == target_id {
         return Ok(Some(KeyVisibility::Full));
     }
 
@@ -149,23 +157,25 @@ async fn key_visibility(
     // and visibility scoping" — and never to decide whether an action is permitted.
     if descendant_key_ids(db, caller.id)
         .await?
-        .contains(&target.id)
+        .contains(&target_id)
     {
         return Ok(Some(KeyVisibility::Full));
     }
 
     // Shared resource: does the target hold a row on any hook the caller manages?
     let managed = managed_hook_ids(db, caller.id).await?;
-    if !managed.is_empty() {
-        let shares = ApiKeyHookPermission::find()
-            .filter(api_key_hook_permission::Column::ApiKeyId.eq(target.id))
-            .filter(api_key_hook_permission::Column::HookId.is_in(managed))
-            .one(db)
-            .await?
-            .is_some();
-        if shares {
-            return Ok(Some(KeyVisibility::Minimal));
-        }
+    if !managed.is_empty()
+        && select_col::<ApiKeyHookPermission, Uuid>(
+            db,
+            api_key_hook_permission::Column::Id,
+            Condition::all()
+                .add(api_key_hook_permission::Column::ApiKeyId.eq(target_id))
+                .add(api_key_hook_permission::Column::HookId.is_in(managed)),
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(Some(KeyVisibility::Minimal));
     }
 
     Ok(None)
@@ -189,7 +199,7 @@ async fn load_administrable_key(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if let Some(KeyVisibility::Full) = key_visibility(db, caller, &target).await? {
+    if let Some(KeyVisibility::Full) = key_visibility(db, caller, target.id).await? {
         Ok(target)
     } else {
         tracing::warn!(
@@ -271,29 +281,58 @@ pub struct MeResponse {
     pub keyless_hooks_allowed: bool,
 }
 
+async fn load_hook_permission_rows(
+    db: &sea_orm::DatabaseConnection,
+    key_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<HookPermissionView>>, AppError> {
+    if key_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid, bool, bool, bool, String)> = ApiKeyHookPermission::find()
+        .select_only()
+        .columns([
+            api_key_hook_permission::Column::ApiKeyId,
+            api_key_hook_permission::Column::HookId,
+            api_key_hook_permission::Column::CanExecute,
+            api_key_hook_permission::Column::CanManage,
+            api_key_hook_permission::Column::CanViewExecution,
+        ])
+        .column(hook::Column::Name)
+        .join(
+            JoinType::InnerJoin,
+            api_key_hook_permission::Relation::Hook.def(),
+        )
+        .filter(api_key_hook_permission::Column::ApiKeyId.is_in(key_ids.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await?;
+
+    let mut by_key: std::collections::HashMap<Uuid, Vec<HookPermissionView>> =
+        std::collections::HashMap::new();
+    for (api_key_id, hook_id, can_execute, can_manage, can_view_execution, hook_name) in rows {
+        by_key
+            .entry(api_key_id)
+            .or_default()
+            .push(HookPermissionView {
+                hook_id,
+                hook_name,
+                can_execute,
+                can_manage,
+                can_view_execution,
+            });
+    }
+    Ok(by_key)
+}
+
 /// Builds the per-hook permission views for one key.
 pub(crate) async fn load_hook_permissions(
     db: &sea_orm::DatabaseConnection,
     key_id: Uuid,
 ) -> Result<Vec<HookPermissionView>, AppError> {
-    let rows = ApiKeyHookPermission::find()
-        .filter(api_key_hook_permission::Column::ApiKeyId.eq(key_id))
-        .find_also_related(Hook)
-        .all(db)
-        .await?;
-
-    Ok(rows
-        .into_iter()
-        .filter_map(|(perm, hook)| {
-            hook.map(|h| HookPermissionView {
-                hook_id: perm.hook_id,
-                hook_name: h.name,
-                can_execute: perm.can_execute,
-                can_manage: perm.can_manage,
-                can_view_execution: perm.can_view_execution,
-            })
-        })
-        .collect())
+    Ok(load_hook_permission_rows(db, &[key_id])
+        .await?
+        .remove(&key_id)
+        .unwrap_or_default())
 }
 
 /// Handles `GET /api/auth/me` — the identity and scope payload the SPA renders its tabs from.
@@ -507,6 +546,103 @@ fn api_key_summary(
     }
 }
 
+fn mint_bearer_credential() -> (String, String, String) {
+    let plaintext_key = generate_random_key();
+    let key_hash = hash_key(&plaintext_key);
+    let prefix = plaintext_key.chars().take(8).collect();
+    (plaintext_key, key_hash, prefix)
+}
+
+enum RotationKind {
+    Full,
+    BearerOnly,
+    SigningOnly,
+}
+
+async fn rotate_key_material(
+    state: &AppState,
+    caller: &api_key::Model,
+    client_ip: std::net::IpAddr,
+    id: Uuid,
+    kind: RotationKind,
+) -> Result<axum::response::Response, AppError> {
+    if !caller.is_master && !caller.can_manage_keys {
+        return Err(AppError::Forbidden("Permission denied".to_owned()));
+    }
+    let action = match kind {
+        RotationKind::Full => "rotate",
+        RotationKind::BearerOnly | RotationKind::SigningOnly => "regenerate",
+    };
+    let target = load_administrable_key(&state.db, caller, id).await?;
+    guard_master_to_administer(caller, &target, action)?;
+    refuse_master_lifecycle_action(&target, action)?;
+    let reference = format_reference(&target.name, id);
+    let name = target.name.clone();
+
+    let mut active: api_key::ActiveModel = target.into();
+    let bearer = (!matches!(kind, RotationKind::SigningOnly)).then(|| {
+        let (plaintext_key, key_hash, prefix) = mint_bearer_credential();
+        active.key_hash = Set(key_hash);
+        active.prefix = Set(prefix);
+        plaintext_key
+    });
+    let signing = if matches!(kind, RotationKind::BearerOnly) {
+        None
+    } else {
+        let (key_id, signing_secret, sealed_secret) = mint_signing_pair(&state.cipher)?;
+        active.key_id = Set(Some(key_id.clone()));
+        active.signing_secret = Set(Some(sealed_secret));
+        Some((key_id, signing_secret))
+    };
+    active.updated_at = Set(crate::time_serde::now_utc());
+    active.update(&state.db).await?;
+
+    let (audit_action, detail, response) = match (bearer, signing) {
+        (Some(plaintext_key), Some((key_id, signing_secret))) => (
+            "KEY_ROTATE",
+            format!("Rotated secret for key {reference}"),
+            Json(RotateKeyResponse {
+                id,
+                plaintext_key,
+                key_id,
+                signing_secret,
+            })
+            .into_response(),
+        ),
+        (Some(plaintext_key), None) => (
+            "KEY_REGENERATE_KEY",
+            format!(
+                "Regenerated the bearer API key for {reference}; its signing secret is unchanged"
+            ),
+            Json(RegenerateKeyResponse { id, plaintext_key }).into_response(),
+        ),
+        (None, Some((key_id, signing_secret))) => (
+            "KEY_REGENERATE_SECRET",
+            format!(
+                "Regenerated the signing secret for {reference}; its bearer API key is unchanged"
+            ),
+            Json(RegenerateSecretResponse {
+                id,
+                key_id,
+                signing_secret,
+            })
+            .into_response(),
+        ),
+        (None, None) => return Err(AppError::Internal),
+    };
+
+    create_audit_log(
+        &state.db,
+        caller,
+        client_ip,
+        audit_action,
+        Some(name),
+        Some(detail),
+    )
+    .await?;
+    Ok(response)
+}
+
 /// Handles `POST /api/keys`.
 pub(crate) async fn create_api_key(
     State(state): State<AppState>,
@@ -557,9 +693,7 @@ pub(crate) async fn create_api_key(
     let max_concurrent_jobs = payload.max_concurrent_jobs.unwrap_or(10);
     validate_concurrency(max_concurrent_jobs)?;
 
-    let plaintext_key = generate_random_key();
-    let key_hash = hash_key(&plaintext_key);
-    let prefix = plaintext_key.chars().take(8).collect::<String>();
+    let (plaintext_key, key_hash, prefix) = mint_bearer_credential();
     // `None` all around for a bearer-only key — the same shape `key_id`'s doc comment already
     // describes for "keys issued before signing secrets existed", now reachable by request instead
     // of only by predating the feature.
@@ -638,71 +772,47 @@ pub(crate) async fn list_api_keys(
     // hook membership — for *every key in the deployment* to any `can_manage_keys` holder. One
     // shared hook was enough to read another parent's entire configuration, which is precisely the
     // "keyhole" §4 names.
-    let keys = ApiKey::find()
+    let (subtree, managed, shared_holders, query) = if key.is_master {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            ApiKey::find(),
+        )
+    } else {
+        let subtree = descendant_key_ids(&state.db, key.id).await?;
+        let managed = managed_hook_ids(&state.db, key.id).await?;
+        let shared_holders: std::collections::HashSet<Uuid> = if managed.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            select_cols::<ApiKeyHookPermission, Uuid>(
+                &state.db,
+                api_key_hook_permission::Column::ApiKeyId,
+                api_key_hook_permission::Column::HookId.is_in(managed.iter().copied()),
+            )
+            .await?
+            .into_iter()
+            .collect()
+        };
+        let visible_ids: std::collections::HashSet<Uuid> = [key.id]
+            .into_iter()
+            .chain(subtree.iter().copied())
+            .chain(shared_holders.iter().copied())
+            .collect();
+        (
+            subtree,
+            managed,
+            shared_holders,
+            ApiKey::find().filter(api_key::Column::Id.is_in(visible_ids)),
+        )
+    };
+    let keys = query
         .order_by_asc(api_key::Column::CreatedAt)
         .all(&state.db)
         .await?;
-    // Computed once for the whole listing rather than per key: the alternative is two extra queries
-    // per row, and neither answer changes within a single request.
-    let subtree = if key.is_master {
-        Vec::new()
-    } else {
-        descendant_key_ids(&state.db, key.id).await?
-    };
-    let managed = if key.is_master {
-        Vec::new()
-    } else {
-        managed_hook_ids(&state.db, key.id).await?
-    };
-    let shared_holders: std::collections::HashSet<Uuid> = if managed.is_empty() {
-        std::collections::HashSet::new()
-    } else {
-        ApiKeyHookPermission::find()
-            .filter(api_key_hook_permission::Column::HookId.is_in(managed.clone()))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|p| p.api_key_id)
-            .collect()
-    };
 
-    let target_key_ids: Vec<Uuid> = keys
-        .iter()
-        .filter(|m| {
-            key.is_master
-                || m.id == key.id
-                || subtree.contains(&m.id)
-                || shared_holders.contains(&m.id)
-        })
-        .map(|m| m.id)
-        .collect();
-
-    let all_perms = if target_key_ids.is_empty() {
-        Vec::new()
-    } else {
-        ApiKeyHookPermission::find()
-            .filter(api_key_hook_permission::Column::ApiKeyId.is_in(target_key_ids))
-            .find_also_related(Hook)
-            .all(&state.db)
-            .await?
-    };
-
-    let mut permissions_by_key: std::collections::HashMap<Uuid, Vec<HookPermissionView>> =
-        std::collections::HashMap::new();
-    for (perm, hook) in all_perms {
-        if let Some(h) = hook {
-            permissions_by_key
-                .entry(perm.api_key_id)
-                .or_default()
-                .push(HookPermissionView {
-                    hook_id: perm.hook_id,
-                    hook_name: h.name,
-                    can_execute: perm.can_execute,
-                    can_manage: perm.can_manage,
-                    can_view_execution: perm.can_view_execution,
-                });
-        }
-    }
+    let target_key_ids: Vec<Uuid> = keys.iter().map(|m| m.id).collect();
+    let mut permissions_by_key = load_hook_permission_rows(&state.db, &target_key_ids).await?;
 
     let mut views = Vec::with_capacity(keys.len());
     for model in keys {
@@ -726,8 +836,6 @@ pub(crate) async fn list_api_keys(
                 partial: true,
             }));
         }
-        // Otherwise omitted entirely — a key outside every scope is not listed at all, which is the
-        // listing form of oracle discipline: absent and invisible look the same.
     }
     Ok(Json(views))
 }
@@ -800,11 +908,10 @@ pub(crate) async fn update_api_key(
     let effective_can_manage_keys = payload.can_manage_keys.unwrap_or(target.can_manage_keys);
     // Same "effective" reasoning for `canonical_template`: the payload's, if it named one
     // (non-empty), else whatever the target already has.
-    let effective_canonical_template = match &payload.canonical_template {
-        Some(t) if !t.is_empty() => Some(t.as_str()),
-        Some(_) => None,
-        None => target.canonical_template.as_deref(),
-    };
+    let effective_canonical_template = super::support::effective_optional_str(
+        payload.canonical_template.as_deref(),
+        target.canonical_template.as_deref(),
+    );
     guard_canonical_v1_for_key_management(
         effective_can_manage_keys,
         target.hmac_mode,
@@ -819,31 +926,23 @@ pub(crate) async fn update_api_key(
     }
 
     let mut active: api_key::ActiveModel = target.into();
-    if let Some(name) = payload.name {
-        active.name = Set(name);
+    macro_rules! set_if_some {
+        ($field:ident, $val:expr) => {
+            if let Some(v) = $val {
+                active.$field = Set(v);
+            }
+        };
     }
-    if let Some(bound_ips) = payload.bound_ips {
-        active.bound_ips = Set(Some(bound_ips));
-    }
-    if let Some(jobs) = payload.max_concurrent_jobs {
-        active.max_concurrent_jobs = Set(jobs);
-    }
-    if let Some(template) = payload.canonical_template {
-        active.canonical_template = Set(if template.is_empty() {
-            None
-        } else {
-            Some(template)
-        });
-    }
-    if let Some(v) = payload.can_manage_keys {
-        active.can_manage_keys = Set(v);
-    }
-    if let Some(v) = payload.can_manage_hooks {
-        active.can_manage_hooks = Set(v);
-    }
-    if let Some(v) = payload.can_manage_ssh {
-        active.can_manage_ssh = Set(v);
-    }
+    set_if_some!(name, payload.name);
+    set_if_some!(bound_ips, payload.bound_ips.map(Some));
+    set_if_some!(max_concurrent_jobs, payload.max_concurrent_jobs);
+    set_if_some!(
+        canonical_template,
+        payload.canonical_template.map(non_empty)
+    );
+    set_if_some!(can_manage_keys, payload.can_manage_keys);
+    set_if_some!(can_manage_hooks, payload.can_manage_hooks);
+    set_if_some!(can_manage_ssh, payload.can_manage_ssh);
     active.updated_at = Set(crate::time_serde::now_utc());
     let updated = active.update(&state.db).await?;
 
@@ -867,9 +966,7 @@ pub(crate) async fn update_api_key(
 /// "type, id, name, and current owner").
 #[derive(Serialize)]
 pub struct OwnedEntity {
-    /// What kind of thing this is. Currently always `"hook"`: hooks are the only owned entity in
-    /// this service (see the terminology note in `AGENT_NOTES.MD`). The field is present anyway,
-    /// because §6 specifies it and because a second owned type must not change the payload shape.
+    /// What kind of thing this is: `"hook"`, `"ssh_target"`, or `"ssh_credential"`.
     #[serde(rename = "type")]
     pub entity_type: &'static str,
     /// The entity's id, and the key a resolution is addressed to.
@@ -950,63 +1047,335 @@ pub(crate) async fn collect_subtree_inventory(
     subtree.extend(descendant_key_ids(db, root).await?);
 
     let doomed = ApiKey::find()
-        .filter(api_key::Column::Id.is_in(subtree.clone()))
+        .select_only()
+        .columns([api_key::Column::Id, api_key::Column::Name])
+        .filter(api_key::Column::Id.is_in(subtree.iter().copied()))
         .order_by_asc(api_key::Column::CreatedAt)
+        .into_tuple::<(Uuid, String)>()
         .all(db)
         .await?
         .into_iter()
-        .map(|k| DoomedKey {
-            id: k.id,
-            name: k.name,
-        })
+        .map(|(id, name)| DoomedKey { id, name })
         .collect();
 
     // Soft-deleted hooks are included on purpose. A hook in the trash is still recoverable and
     // still owned; letting the cascade leave it ownerless would quietly make it master-only
     // forever, which is a decision the operator never made.
-    let inventory = Hook::find()
-        .filter(hook::Column::OwnerKeyId.is_in(subtree.clone()))
+    let mut inventory: Vec<OwnedEntity> = Hook::find()
+        .select_only()
+        .columns([
+            hook::Column::Id,
+            hook::Column::Name,
+            hook::Column::OwnerKeyId,
+        ])
+        .filter(hook::Column::OwnerKeyId.is_in(subtree.iter().copied()))
         .order_by_asc(hook::Column::Name)
+        .into_tuple::<(Uuid, String, Option<Uuid>)>()
         .all(db)
         .await?
         .into_iter()
-        .filter_map(|h| {
-            h.owner_key_id.map(|owner| OwnedEntity {
+        .filter_map(|(id, name, owner_key_id)| {
+            owner_key_id.map(|current_owner| OwnedEntity {
                 entity_type: "hook",
-                id: h.id,
-                name: h.name,
-                current_owner: owner,
+                id,
+                name,
+                current_owner,
             })
         })
         .collect();
+
+    inventory.extend(
+        SshTarget::find()
+            .select_only()
+            .columns([
+                ssh_target::Column::Id,
+                ssh_target::Column::Name,
+                ssh_target::Column::OwnerKeyId,
+            ])
+            .filter(ssh_target::Column::OwnerKeyId.is_in(subtree.iter().copied()))
+            .order_by_asc(ssh_target::Column::Name)
+            .into_tuple::<(Uuid, String, Option<Uuid>)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(|(id, name, owner_key_id)| {
+                owner_key_id.map(|current_owner| OwnedEntity {
+                    entity_type: "ssh_target",
+                    id,
+                    name,
+                    current_owner,
+                })
+            }),
+    );
+
+    inventory.extend(
+        SshCredential::find()
+            .select_only()
+            .columns([
+                ssh_credential::Column::Id,
+                ssh_credential::Column::Name,
+                ssh_credential::Column::OwnerKeyId,
+            ])
+            .filter(ssh_credential::Column::OwnerKeyId.is_in(subtree.iter().copied()))
+            .order_by_asc(ssh_credential::Column::Name)
+            .into_tuple::<(Uuid, String, Option<Uuid>)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(|(id, name, owner_key_id)| {
+                owner_key_id.map(|current_owner| OwnedEntity {
+                    entity_type: "ssh_credential",
+                    id,
+                    name,
+                    current_owner,
+                })
+            }),
+    );
 
     Ok((subtree, doomed, inventory))
 }
 
 async fn validate_reassignments(
     db: &sea_orm::DatabaseConnection,
+    caller: &api_key::Model,
     subtree: &[Uuid],
     resolutions: &std::collections::HashMap<Uuid, EntityResolution>,
 ) -> Result<(), AppError> {
     // Validate every reassignment *before* applying any of them, so a bad target in the middle of
     // the map cannot leave the subtree half-resolved and half-deleted.
     let doomed_ids: std::collections::HashSet<Uuid> = subtree.iter().copied().collect();
-    for (entity_id, resolution) in resolutions {
-        if let EntityResolution::Reassign { to } = resolution {
-            if doomed_ids.contains(to) {
+    let mut reassignments = Vec::new();
+    let mut target_ids = std::collections::HashSet::new();
+    for (&entity_id, resolution) in resolutions {
+        if let &EntityResolution::Reassign { to } = resolution {
+            if doomed_ids.contains(&to) {
                 return Err(AppError::InvalidInput(format!(
-                    "cannot reassign '{entity_id}' to '{to}': that key is inside the subtree being                      deleted"
+                    "cannot reassign '{entity_id}' to '{to}': that key is inside the subtree being deleted"
                 )));
             }
-            if ApiKey::find_by_id(*to).one(db).await?.is_none() {
-                return Err(AppError::InvalidInput(format!(
-                    "cannot reassign '{entity_id}' to '{to}': no such API key"
-                )));
+            target_ids.insert(to);
+            reassignments.push((entity_id, to));
+        }
+    }
+    if target_ids.is_empty() {
+        return Ok(());
+    }
+
+    let existing_ids: std::collections::HashSet<Uuid> = select_cols::<ApiKey, Uuid>(
+        db,
+        api_key::Column::Id,
+        api_key::Column::Id.is_in(target_ids),
+    )
+    .await?
+    .into_iter()
+    .collect();
+    // Match `KeyVisibility::Full` scope (`caller.id` or `descendant_key_ids`) for non-master
+    // callers, computed once to avoid both N+1 queries and per-target timing differences.
+    // Out-of-scope targets return the exact same error as nonexistent keys (§4 oracle discipline).
+    let visible_ids: Option<std::collections::HashSet<Uuid>> = if caller.is_master {
+        None
+    } else {
+        let mut allowed = descendant_key_ids(db, caller.id).await?;
+        allowed.insert(caller.id);
+        Some(allowed)
+    };
+    for (entity_id, to) in reassignments {
+        let exists = existing_ids.contains(&to);
+        let in_scope = visible_ids
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&to));
+        if !exists || !in_scope {
+            if exists {
+                tracing::warn!(
+                    key = %caller.prefix,
+                    target = %to,
+                    "§4: reassignment target outside the caller's full-visibility scope; refused as nonexistent"
+                );
             }
+            return Err(AppError::InvalidInput(format!(
+                "cannot reassign '{entity_id}' to '{to}': no such API key"
+            )));
         }
     }
 
     Ok(())
+}
+
+#[derive(Default)]
+struct KeyDeletionResolutionCounts {
+    deleted_hooks: u64,
+    reassigned_hooks: u64,
+    deleted_targets: u64,
+    reassigned_targets: u64,
+    deleted_credentials: u64,
+    reassigned_credentials: u64,
+}
+
+async fn apply_key_deletion_resolutions(
+    txn: &sea_orm::DatabaseTransaction,
+    caller_id: Uuid,
+    inventory: &[OwnedEntity],
+    resolutions: &std::collections::HashMap<Uuid, EntityResolution>,
+) -> Result<KeyDeletionResolutionCounts, AppError> {
+    let now = crate::time_serde::now_utc();
+    let entity_meta: std::collections::HashMap<Uuid, (&'static str, &str)> = inventory
+        .iter()
+        .map(|e| (e.id, (e.entity_type, e.name.as_str())))
+        .collect();
+
+    let mut hooks_to_delete: Vec<Uuid> = Vec::new();
+    let mut hooks_by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>> =
+        std::collections::HashMap::new();
+    let mut targets_to_delete: Vec<(Uuid, &str)> = Vec::new();
+    let mut targets_by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>> =
+        std::collections::HashMap::new();
+    let mut creds_to_delete: Vec<(Uuid, &str)> = Vec::new();
+    let mut creds_by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>> =
+        std::collections::HashMap::new();
+
+    for (entity_id, resolution) in resolutions {
+        let Some(&(entity_type, name)) = entity_meta.get(entity_id) else {
+            continue;
+        };
+        match (entity_type, resolution) {
+            ("hook", EntityResolution::Delete) => hooks_to_delete.push(*entity_id),
+            ("hook", EntityResolution::Reassign { to }) => {
+                hooks_by_assignee.entry(*to).or_default().push(*entity_id);
+            }
+            ("ssh_target", EntityResolution::Delete) => targets_to_delete.push((*entity_id, name)),
+            ("ssh_target", EntityResolution::Reassign { to }) => {
+                targets_by_assignee.entry(*to).or_default().push(*entity_id);
+            }
+            ("ssh_credential", EntityResolution::Delete) => {
+                creds_to_delete.push((*entity_id, name));
+            }
+            ("ssh_credential", EntityResolution::Reassign { to }) => {
+                creds_by_assignee.entry(*to).or_default().push(*entity_id);
+            }
+            _ => {}
+        }
+    }
+
+    let mut counts = KeyDeletionResolutionCounts::default();
+
+    if !hooks_to_delete.is_empty() {
+        counts.deleted_hooks =
+            soft_delete_hooks_where(txn, caller_id, now, hook::Column::Id.is_in(hooks_to_delete))
+                .await?;
+    }
+    for (to, hook_ids) in hooks_by_assignee {
+        counts.reassigned_hooks += Hook::update_many()
+            .col_expr(hook::Column::OwnerKeyId, Expr::value(Some(to)))
+            .col_expr(hook::Column::UpdatedAt, Expr::value(now))
+            .filter(hook::Column::Id.is_in(hook_ids))
+            .exec(txn)
+            .await?
+            .rows_affected;
+    }
+
+    if !targets_to_delete.is_empty() || !targets_by_assignee.is_empty() {
+        let (deleted_targets, reassigned_targets) =
+            apply_ssh_target_resolutions(txn, now, &targets_to_delete, targets_by_assignee).await?;
+        counts.deleted_targets = deleted_targets;
+        counts.reassigned_targets = reassigned_targets;
+    }
+
+    if !creds_to_delete.is_empty() || !creds_by_assignee.is_empty() {
+        let (deleted_credentials, reassigned_credentials) =
+            apply_ssh_credential_resolutions(txn, now, &creds_to_delete, creds_by_assignee).await?;
+        counts.deleted_credentials = deleted_credentials;
+        counts.reassigned_credentials = reassigned_credentials;
+    }
+
+    Ok(counts)
+}
+
+async fn apply_ssh_target_resolutions(
+    txn: &sea_orm::DatabaseTransaction,
+    now: time::PrimitiveDateTime,
+    targets_to_delete: &[(Uuid, &str)],
+    targets_by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>>,
+) -> Result<(u64, u64), AppError> {
+    let mut deleted = 0u64;
+    if !targets_to_delete.is_empty() {
+        for &(target_id, target_name) in targets_to_delete {
+            Hook::update_many()
+                .col_expr(hook::Column::IsActive, Expr::value(false))
+                .col_expr(
+                    hook::Column::DisabledReason,
+                    Expr::value(Some(format!("SSH target '{target_name}' was deleted"))),
+                )
+                .col_expr(hook::Column::SshTargetId, Expr::value(Option::<Uuid>::None))
+                .col_expr(hook::Column::UpdatedAt, Expr::value(now))
+                .filter(hook::Column::SshTargetId.eq(target_id))
+                .exec(txn)
+                .await?;
+        }
+        let target_ids: Vec<Uuid> = targets_to_delete.iter().map(|&(id, _)| id).collect();
+        deleted = SshTarget::delete_many()
+            .filter(ssh_target::Column::Id.is_in(target_ids))
+            .exec(txn)
+            .await?
+            .rows_affected;
+    }
+
+    let mut reassigned = 0u64;
+    for (to, target_ids) in targets_by_assignee {
+        reassigned += SshTarget::update_many()
+            .col_expr(ssh_target::Column::OwnerKeyId, Expr::value(Some(to)))
+            .col_expr(ssh_target::Column::UpdatedAt, Expr::value(now))
+            .filter(ssh_target::Column::Id.is_in(target_ids))
+            .exec(txn)
+            .await?
+            .rows_affected;
+    }
+
+    Ok((deleted, reassigned))
+}
+
+async fn apply_ssh_credential_resolutions(
+    txn: &sea_orm::DatabaseTransaction,
+    now: time::PrimitiveDateTime,
+    creds_to_delete: &[(Uuid, &str)],
+    creds_by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>>,
+) -> Result<(u64, u64), AppError> {
+    let mut deleted = 0u64;
+    if !creds_to_delete.is_empty() {
+        for &(cred_id, cred_name) in creds_to_delete {
+            let blocking = SshTarget::find()
+                .select_only()
+                .column(ssh_target::Column::Name)
+                .filter(ssh_target::Column::CredentialId.eq(cred_id))
+                .into_tuple::<String>()
+                .all(txn)
+                .await?;
+            if !blocking.is_empty() {
+                return Err(AppError::Conflict(format!(
+                    "Cannot delete SSH credential '{cred_name}': still used by target(s): {}",
+                    blocking.join(", ")
+                )));
+            }
+        }
+        let cred_ids: Vec<Uuid> = creds_to_delete.iter().map(|&(id, _)| id).collect();
+        deleted = SshCredential::delete_many()
+            .filter(ssh_credential::Column::Id.is_in(cred_ids))
+            .exec(txn)
+            .await?
+            .rows_affected;
+    }
+
+    let mut reassigned = 0u64;
+    for (to, cred_ids) in creds_by_assignee {
+        reassigned += SshCredential::update_many()
+            .col_expr(ssh_credential::Column::OwnerKeyId, Expr::value(Some(to)))
+            .col_expr(ssh_credential::Column::UpdatedAt, Expr::value(now))
+            .filter(ssh_credential::Column::Id.is_in(cred_ids))
+            .exec(txn)
+            .await?
+            .rows_affected;
+    }
+
+    Ok((deleted, reassigned))
 }
 
 /// Handles `DELETE /api/keys/{id}` — cascading deletion with the §6 pre-flight inventory.
@@ -1065,21 +1434,18 @@ pub(crate) async fn delete_api_key(
         )));
     }
 
-    let unresolved: Vec<&OwnedEntity> = inventory
+    let unresolved_count = inventory
         .iter()
         .filter(|e| !payload.resolutions.contains_key(&e.id))
-        .collect();
-    if !unresolved.is_empty() {
+        .count();
+    if unresolved_count > 0 {
         tracing::info!(
             key = %key.prefix,
             target = %target.prefix,
             owned = inventory.len(),
-            unresolved = unresolved.len(),
+            unresolved = unresolved_count,
             "§6: key deletion refused pending an ownership resolution map"
         );
-        // Read before `inventory` is moved into the details below: `unresolved` borrows it, so the
-        // count has to outlive the borrow rather than be taken from it afterwards.
-        let unresolved_count = unresolved.len();
 
         let details = serde_json::to_value(InventoryRefusalDetails {
             subtree: doomed,
@@ -1104,47 +1470,23 @@ pub(crate) async fn delete_api_key(
         });
     }
 
-    validate_reassignments(&state.db, &subtree, &payload.resolutions).await?;
+    validate_reassignments(&state.db, &key, &subtree, &payload.resolutions).await?;
 
-    let now = crate::time_serde::now_utc();
-    let mut deleted_hooks = 0usize;
-    let mut reassigned_hooks = 0usize;
-    for (entity_id, resolution) in &payload.resolutions {
-        let Some(model) = Hook::find_by_id(*entity_id).one(&state.db).await? else {
-            continue;
-        };
-        let mut active: hook::ActiveModel = model.into();
-        match resolution {
-            EntityResolution::Delete => {
-                // Soft, like every other deletion here: the hook's parameters, permission grants
-                // and execution history survive, and the 92-day purge stays the only thing that
-                // destroys them. §6's "data is never destroyed implicitly" is about side effects,
-                // and this is an explicit instruction — but explicit does not have to mean
-                // irreversible.
-                active.is_deleted = Set(true);
-                active.deleted_at = Set(Some(now));
-                active.deleted_by = Set(Some(key.id.to_string()));
-                deleted_hooks += 1;
-            }
-            EntityResolution::Reassign { to } => {
-                active.owner_key_id = Set(Some(*to));
-                reassigned_hooks += 1;
-            }
-        }
-        active.updated_at = Set(now);
-        active.update(&state.db).await?;
-    }
+    let txn = state.db.begin().await?;
+    let counts =
+        apply_key_deletion_resolutions(&txn, key.id, &inventory, &payload.resolutions).await?;
 
     // The cascade itself. Permission rows follow via the schema's existing `ON DELETE CASCADE`, and
     // `executions.api_key_id` is `ON DELETE SET NULL`, so run history survives its author — which
     // is what makes the audit trail worth keeping.
     let result = ApiKey::delete_many()
-        .filter(api_key::Column::Id.is_in(subtree.clone()))
-        .exec(&state.db)
+        .filter(api_key::Column::Id.is_in(subtree.iter().copied()))
+        .exec(&txn)
         .await?;
     if result.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    txn.commit().await?;
 
     create_audit_log(
         &state.db,
@@ -1153,8 +1495,14 @@ pub(crate) async fn delete_api_key(
         "KEY_DELETE",
         Some(name),
         Some(format!(
-            "Deleted key {reference} and {} descendant key(s); {reassigned_hooks} hook(s)              reassigned, {deleted_hooks} hook(s) moved to the trash",
-            subtree.len().saturating_sub(1)
+            "Deleted key {reference} and {} descendant key(s); {} hook(s) reassigned, {} hook(s) moved to the trash; {} SSH target(s) reassigned, {} deleted; {} SSH credential(s) reassigned, {} deleted",
+            subtree.len().saturating_sub(1),
+            counts.reassigned_hooks,
+            counts.deleted_hooks,
+            counts.reassigned_targets,
+            counts.deleted_targets,
+            counts.reassigned_credentials,
+            counts.deleted_credentials,
         )),
     )
     .await?;
@@ -1183,50 +1531,7 @@ pub(crate) async fn rotate_api_key(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_keys {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-
-    let target = load_administrable_key(&state.db, &key, id).await?;
-    // The response hands back the new plaintext secret, so rotating someone else's master key is
-    // credential theft with a lockout attached rather than mere administration.
-    guard_master_to_administer(&key, &target, "rotate")?;
-    refuse_master_lifecycle_action(&target, "rotate")?;
-    let reference = format_reference(&target.name, id);
-    let name = target.name.clone();
-
-    let plaintext_key = generate_random_key();
-    let key_hash = hash_key(&plaintext_key);
-    let prefix = plaintext_key.chars().take(8).collect::<String>();
-    // Rotation replaces the signing pair as well: a rotation is a response to "this credential may
-    // be compromised", and leaving the old signing secret in place would keep an attacker able to
-    // forge signatures. It is also how a pre-signature-auth key acquires its first pair.
-    let (key_id, signing_secret, sealed_secret) = mint_signing_pair(&state.cipher)?;
-
-    let mut active: api_key::ActiveModel = target.into();
-    active.key_hash = Set(key_hash);
-    active.prefix = Set(prefix);
-    active.key_id = Set(Some(key_id.clone()));
-    active.signing_secret = Set(Some(sealed_secret));
-    active.updated_at = Set(crate::time_serde::now_utc());
-    active.update(&state.db).await?;
-
-    create_audit_log(
-        &state.db,
-        &key,
-        client_ip.0,
-        "KEY_ROTATE",
-        Some(name),
-        Some(format!("Rotated secret for key {reference}")),
-    )
-    .await?;
-
-    Ok(Json(RotateKeyResponse {
-        id,
-        plaintext_key,
-        key_id,
-        signing_secret,
-    }))
+    rotate_key_material(&state, &key, client_ip.0, id, RotationKind::Full).await
 }
 
 /// Response after regenerating only an API key's bearer credential.
@@ -1254,41 +1559,7 @@ pub(crate) async fn regenerate_key(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_keys {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-
-    let target = load_administrable_key(&state.db, &key, id).await?;
-    // Same rationale as `rotate_api_key`: the response hands back a working plaintext credential,
-    // so doing this to someone else's master key is credential theft with a lockout attached.
-    guard_master_to_administer(&key, &target, "regenerate")?;
-    refuse_master_lifecycle_action(&target, "regenerate")?;
-    let reference = format_reference(&target.name, id);
-    let name = target.name.clone();
-
-    let plaintext_key = generate_random_key();
-    let key_hash = hash_key(&plaintext_key);
-    let prefix = plaintext_key.chars().take(8).collect::<String>();
-
-    let mut active: api_key::ActiveModel = target.into();
-    active.key_hash = Set(key_hash);
-    active.prefix = Set(prefix);
-    active.updated_at = Set(crate::time_serde::now_utc());
-    active.update(&state.db).await?;
-
-    create_audit_log(
-        &state.db,
-        &key,
-        client_ip.0,
-        "KEY_REGENERATE_KEY",
-        Some(name),
-        Some(format!(
-            "Regenerated the bearer API key for {reference}; its signing secret is unchanged"
-        )),
-    )
-    .await?;
-
-    Ok(Json(RegenerateKeyResponse { id, plaintext_key }))
+    rotate_key_material(&state, &key, client_ip.0, id, RotationKind::BearerOnly).await
 }
 
 /// Response after regenerating only an API key's HMAC signing pair.
@@ -1319,41 +1590,7 @@ pub(crate) async fn regenerate_secret(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_keys {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-
-    let target = load_administrable_key(&state.db, &key, id).await?;
-    guard_master_to_administer(&key, &target, "regenerate")?;
-    refuse_master_lifecycle_action(&target, "regenerate")?;
-    let reference = format_reference(&target.name, id);
-    let name = target.name.clone();
-
-    let (key_id, signing_secret, sealed_secret) = mint_signing_pair(&state.cipher)?;
-
-    let mut active: api_key::ActiveModel = target.into();
-    active.key_id = Set(Some(key_id.clone()));
-    active.signing_secret = Set(Some(sealed_secret));
-    active.updated_at = Set(crate::time_serde::now_utc());
-    active.update(&state.db).await?;
-
-    create_audit_log(
-        &state.db,
-        &key,
-        client_ip.0,
-        "KEY_REGENERATE_SECRET",
-        Some(name),
-        Some(format!(
-            "Regenerated the signing secret for {reference}; its bearer API key is unchanged"
-        )),
-    )
-    .await?;
-
-    Ok(Json(RegenerateSecretResponse {
-        id,
-        key_id,
-        signing_secret,
-    }))
+    rotate_key_material(&state, &key, client_ip.0, id, RotationKind::SigningOnly).await
 }
 
 /// Input for granting a key rights over a hook.
@@ -1406,17 +1643,17 @@ pub(crate) async fn update_key_hook_permissions(
     // scope exists so a parent managing a hook can see who else holds rights on it, and R6 lets it
     // revoke them. Administering the key *entity* still needs full visibility
     // ([`load_administrable_key`]); this is administering one row of a hook it manages.
-    let target_key = ApiKey::find_by_id(id)
+    let (target_name, target_is_master): (String, bool) = ApiKey::find_by_id(id)
+        .select_only()
+        .columns([api_key::Column::Name, api_key::Column::IsMaster])
+        .into_tuple()
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if key_visibility(&state.db, &key, &target_key)
-        .await?
-        .is_none()
-    {
+    if key_visibility(&state.db, &key, id).await?.is_none() {
         return Err(AppError::NotFound);
     }
-    if target_key.is_master {
+    if target_is_master {
         return Err(AppError::InvalidInput(
             "Cannot configure M:N permissions on a master key".to_owned(),
         ));
@@ -1497,7 +1734,7 @@ pub(crate) async fn update_key_hook_permissions(
         Some(hook_model.name.clone()),
         Some(format!(
             "Updated permissions for key {}",
-            format_reference(&target_key.name, id)
+            format_reference(&target_name, id)
         )),
     )
     .await?;
@@ -1588,10 +1825,10 @@ pub(crate) async fn revoke_key_hook_permission(
         return Err(AppError::NotFound);
     }
 
-    let target = ApiKey::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let target_name =
+        select_col::<ApiKey, String>(&state.db, api_key::Column::Name, api_key::Column::Id.eq(id))
+            .await?
+            .ok_or(AppError::NotFound)?;
     create_audit_log(
         &state.db,
         &key,
@@ -1600,7 +1837,7 @@ pub(crate) async fn revoke_key_hook_permission(
         Some(hook_model.name),
         Some(format!(
             "Revoked permissions for key {}",
-            format_reference(&target.name, id)
+            format_reference(&target_name, id)
         )),
     )
     .await?;

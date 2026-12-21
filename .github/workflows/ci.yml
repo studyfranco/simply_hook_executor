@@ -77,9 +77,9 @@ jobs:
       - name: Build binary
         run: cargo build
 
-      - name: Run STDD black-box API and headless UI suite
+      - name: Run STDD black-box API and headless UI suite (test_api_blackbox.py & test_ui_blackbox.py)
         run: |
-          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py
+          PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py # Layer 4: test_ui_blackbox.py
 
       - name: Run live HTTP E2E suite
         run: |

@@ -60,24 +60,20 @@ body {
 
 /* ─── Layout ────────────────────────────────────────────── */
 
-/* Fluid up to a generous cap rather than a fixed 1280px: on anything narrower than the cap the
-   container simply fills the viewport (minus the clamped side padding below), so a 1440px/1920px
-   display is not left with hundreds of pixels of dead margin either side. The cap itself (1800px)
-   stops content over-stretching into unreadable full-bleed rows on a truly ultra-wide (3440px+)
-   display — fluid does not mean unbounded. */
+/* Opacity-only transition: any transform on .container creates a containing block
+   that traps fixed-position .modal-overlay descendants inside the container. */
 .container {
     max-width: min(2400px, 96vw);
     width: 100%;
     margin: 0 auto;
     padding: var(--container-padding-y) var(--container-padding-x);
-    transition: opacity var(--transition-slow), transform var(--transition-slow);
+    transition: opacity var(--transition-slow);
 }
 
 .container.hidden {
     opacity: 0;
-    transform: translateY(10px);
     pointer-events: none;
-    display: block !important; /* Keep block/layout but hide via opacity */
+    display: block !important;
 }
 
 /* ─── Auth / Login Screen ────────────────────────────────── */
@@ -102,7 +98,7 @@ body {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
-    display: flex !important; /* Keep flex to allow transition, but hide via visibility */
+    display: flex !important;
 }
 
 .login-card {
@@ -185,11 +181,6 @@ body {
     align-items: start;
 }
 
-/* A grid item's default min-width is `auto` — sized to its content's intrinsic minimum, not the
-   track it was assigned. The Hooks list card's table (checkboxes, a 5-button Actions column) has a
-   wide min-content width; without this, that width wins and inflates the whole `1fr` track (and
-   therefore the page) past the viewport, rather than the table's own `.table-container` handling
-   the overflow internally via its `overflow-x: auto`, which is the entire point of that wrapper. */
 .grid-layout > * {
     min-width: 0;
 }
@@ -231,6 +222,11 @@ body {
 
 .tab-btn:hover {
     color: var(--text-main);
+}
+
+.tab-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .tab-btn.active {
@@ -304,22 +300,11 @@ body {
     transform: scale(0.97);
 }
 
-/*
- * Keyboard focus ring.
- *
- * Buttons previously had no focus style at all, leaving only the browser default — which against
- * these surface colours is somewhere between faint and invisible. That matters most in the
- * confirmation dialog: `showConfirmModal` puts focus on *Cancel* for destructive actions, and a
- * user who cannot see where focus landed gains nothing from it being in the safe place.
- *
- * `:focus-visible` rather than `:focus`, so a mouse click does not leave a ring behind.
- */
 .btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
-/* The destructive ring is red, so a focused Delete never looks like a focused Cancel. */
 .btn-danger:focus-visible,
 .btn-logout:focus-visible,
 .btn-batch-delete:focus-visible {
@@ -342,27 +327,14 @@ body {
     box-shadow: var(--shadow);
 }
 
-.btn-secondary {
-    background-color: var(--bg-surface);
-    color: var(--text-muted);
-    border-color: var(--border);
-}
-
-.btn-secondary:hover:not(:disabled) {
-    background-color: var(--border);
-    color: var(--text-main);
-}
-
-/* Modal "Cancel"/"Close": a distinct bluish-slate outline theme rather than the generic dark grey
-   of .btn-secondary, so the safe escape hatch reads as its own affordance next to a solid-red
-   confirm/delete button instead of blending into the card background. Matches simply_ip_vault's
-   .btn-cancel. */
+.btn-secondary,
 .btn-cancel {
     background-color: var(--bg-surface);
     color: var(--text-muted);
     border-color: var(--border);
 }
 
+.btn-secondary:hover:not(:disabled),
 .btn-cancel:hover:not(:disabled) {
     background-color: var(--border);
     color: var(--text-main);
@@ -412,6 +384,11 @@ body {
     border-color: var(--accent);
 }
 
+.btn-icon:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .btn-icon:disabled {
     opacity: 0.35;
     cursor: not-allowed;
@@ -422,10 +399,6 @@ body {
     font-size: 0.8rem;
 }
 
-/* A tiny, borderless icon trigger meant to sit inline beside text (a hook's name, in the hooks
-   table) rather than in a button row of its own — the "Copy Execution URL" action, specifically,
-   which is one click an operator reaches for occasionally, not a primary row action worth the same
-   visual weight as Run/Edit/Delete. */
 .btn-icon-inline {
     background: transparent;
     border: none;
@@ -442,9 +415,13 @@ body {
     opacity: 1;
 }
 
-/* Solid, high-contrast style for the "Delete Selected" batch-action buttons — the previous
-   transparent/red-on-red outline style (further dimmed by .btn:disabled's opacity when there
-   was nothing selected) was effectively unreadable against the dark surface behind it. */
+.btn-icon-inline:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 3px;
+}
+
 .btn-batch-delete {
     background-color: #dc2626;
     color: #ffffff;
@@ -464,8 +441,6 @@ body {
 }
 
 .btn-batch-delete:disabled {
-    /* Overrides .btn:disabled's opacity: 0.4, which would otherwise wash out these explicit
-       muted colors into an even harder-to-read state than intended. */
     opacity: 1;
     background-color: #2a2f3d;
     color: #6b7280;
@@ -518,10 +493,6 @@ body {
 }
 
 /* ─── Searchable Combobox ───────────────────────────────── */
-/* A text input + live-filtered dropdown list, progressively enhancing either a free-text filter
-   (the input's own value IS the filter, e.g. the IP Group filter) or a strict select-from-list
-   field backed by a separate hidden value input (e.g. Webhook Target Group). See
-   `SearchableSelect` in app.js. */
 
 .combobox {
     position: relative;
@@ -621,9 +592,6 @@ body {
 
 .data-table {
     width: 100%;
-    /* Gives columns room to breathe before the .table-container wrapper's overflow-x: auto
-       kicks in, rather than the browser silently squeezing every column illegibly thin on a
-       narrow viewport — a wide table (e.g. the 7-column Audit Logs) scrolls cleanly instead. */
     min-width: 640px;
     border-collapse: collapse;
     font-size: 0.88rem;
@@ -655,11 +623,19 @@ body {
     vertical-align: middle;
 }
 
-/* Keeps a hook's name and its inline "Copy Execution URL" button on one line. Without this,
-   auto table layout is free to size the column to the name alone and wrap the button onto a
-   second line the moment every other column's own content leaves it less room to give. */
 .hook-name-cell {
     white-space: nowrap;
+}
+
+.row-actions {
+    white-space: nowrap;
+}
+
+.row-actions-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    align-items: center;
 }
 
 .data-table tbody tr {
@@ -674,9 +650,9 @@ body {
     border-bottom: none;
 }
 
-/* ─── List Section ──────────────────────────────────────── */
+/* ─── List Section & Filters ────────────────────────────── */
 
-.list-section .list-header {
+.list-header {
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -687,6 +663,16 @@ body {
 
 .list-header h2 {
     margin-bottom: 0;
+}
+
+.hooks-header-controls {
+    display: flex;
+    gap: 0.75rem;
+    align-items: center;
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    min-width: 0;
 }
 
 .filters {
@@ -731,6 +717,10 @@ body {
     margin-bottom: 0;
 }
 
+.section-divider {
+    border-top: 1px solid var(--border);
+}
+
 /* Key Reveal Box */
 .key-reveal {
     margin-top: 1rem;
@@ -769,6 +759,25 @@ body {
     cursor: text;
 }
 
+.key-reveal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.35rem;
+}
+
+.key-reveal-header .key-reveal-label {
+    margin-bottom: 0;
+}
+
+.copy-compact-btn {
+    padding: 0.2rem 0.55rem;
+    font-size: 0.75rem;
+    line-height: 1.3;
+    flex: 0 0 auto;
+}
+
 /* ─── Badges ────────────────────────────────────────────── */
 
 .badge {
@@ -781,9 +790,9 @@ body {
     letter-spacing: 0.02em;
     text-transform: uppercase;
     line-height: 1.4;
+    white-space: nowrap;
 }
 
-/* Execution outcome badges: SUCCESS / FAILED / TIMEOUT. */
 .badge-failed {
     background-color: rgba(231, 76, 60, 0.15);
     color: #e74c3c;
@@ -806,10 +815,9 @@ body {
     background-color: rgba(189, 195, 199, 0.12);
     color: var(--text-main);
     border: 1px solid var(--border);
+    gap: 0.4rem;
 }
 
-/* Hooks that escalate via sudo. Deliberately the loudest badge in the table: an operator
-   scanning the list must never miss which entries run as another (often privileged) account. */
 .badge-elevated {
     background-color: rgba(231, 76, 60, 0.18);
     color: #ff8b7d;
@@ -830,16 +838,22 @@ body {
     border: 1px solid var(--border);
 }
 
-.badge-tier.badge-master {
+.badge-tier-master {
     background-color: rgba(28, 220, 154, 0.15);
     color: var(--accent);
     border: 1px solid rgba(28, 220, 154, 0.4);
 }
 
-.badge-tier.badge-parent {
+.badge-tier-parent {
     background-color: rgba(61, 174, 233, 0.14);
     color: var(--highlight);
     border: 1px solid rgba(61, 174, 233, 0.4);
+}
+
+.badge-tier-daughter {
+    background-color: rgba(189, 195, 199, 0.1);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
 }
 
 .badge-scope {
@@ -851,14 +865,69 @@ body {
     font-size: 0.7rem;
 }
 
-.badge-scope-master,
-.scope-badges .badge-tier-master {
+.badge-scope-master {
     background-color: rgba(231, 76, 60, 0.16);
     color: #ff7b6b;
     border: 1px solid rgba(231, 76, 60, 0.45);
     text-transform: none;
     font-family: var(--font-mono);
     font-size: 0.7rem;
+}
+
+.badge-revoke {
+    background: transparent;
+    border: none;
+    color: inherit;
+    font-size: 0.95em;
+    line-height: 1;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+    opacity: 0.6;
+    transition: opacity var(--transition-fast), color var(--transition-fast);
+}
+
+.badge-revoke:hover,
+.badge-revoke:focus-visible {
+    opacity: 1;
+    color: var(--danger);
+    outline: none;
+}
+
+/* ─── Harmonized Audit Log Action Badges ─────────────────── */
+
+.badge-action-create {
+    background-color: rgba(34, 197, 94, 0.15);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.badge-action-delete,
+.badge-danger {
+    background-color: rgba(239, 68, 68, 0.15);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.badge-action-update,
+.badge-warning {
+    background-color: rgba(245, 158, 11, 0.15);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.badge-action-execute,
+.badge-info,
+.badge-highlight {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #60a5fa;
+    border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.badge-action-auth {
+    background-color: rgba(168, 85, 247, 0.15);
+    color: #c084fc;
+    border: 1px solid rgba(168, 85, 247, 0.35);
 }
 
 /* ─── Pagination ────────────────────────────────────────── */
@@ -873,8 +942,6 @@ body {
     padding-top: 0.75rem;
 }
 
-/* Audit Logs still has the simple "Page N" indicator; Execution History's own bar uses the
-   .page-jumper below instead. */
 .pagination #audit-page-indicator {
     color: var(--text-muted);
     font-size: 0.85rem;
@@ -890,16 +957,11 @@ body {
     white-space: nowrap;
 }
 
-/* Without this, `.select-field`'s `width: 100%` fills whatever the flex row leaves it — which,
-   next to nothing but a short label, is nearly the entire pagination bar. */
 .pagination .select-field {
     width: auto;
     flex: 0 0 auto;
 }
 
-/* "Page [n] of N" — the number is an input so a page can be typed directly and jumped to on Enter
-   or blur, but it should read as text sitting in the sentence rather than as a form field. Matches
-   `simply_ip_vault`'s own IP table pagination pattern. */
 .page-jumper {
     display: flex;
     align-items: center;
@@ -918,8 +980,6 @@ body {
     font-variant-numeric: tabular-nums;
 }
 
-/* The spinners steal width from a field this narrow and add nothing — the value is typed or
-   driven by the surrounding buttons. */
 .page-jumper .page-input::-webkit-outer-spin-button,
 .page-jumper .page-input::-webkit-inner-spin-button {
     -webkit-appearance: none;
@@ -940,10 +1000,6 @@ body {
     min-width: 2.25rem;
 }
 
-/* A small spinner shown next to the pagination controls while a page fetch is in flight —
-   particularly a large jump (±5 pages, or a typed page number far from what's cached), which is
-   the one pagination interaction that cannot be a pure client-side slice. Hidden the rest of the
-   time via the shared `.hidden` utility. */
 .pagination-spinner {
     display: inline-block;
     width: 1rem;
@@ -966,7 +1022,7 @@ body {
     position: fixed;
     top: 1.5rem;
     right: 1.5rem;
-    z-index: 9999;
+    z-index: 30000;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
@@ -976,31 +1032,34 @@ body {
 .toast {
     padding: 0.85rem 1.25rem;
     border-radius: var(--radius);
-    background-color: var(--bg-card);
+    background-color: #383e45;
     color: var(--text-main);
     box-shadow: var(--shadow-lg);
+    border: 1px solid #565b63;
     border-left: 4px solid var(--accent);
-    transform: translateX(120%);
+    transform: translateY(-8px);
     opacity: 0;
-    transition: all var(--transition-slow);
+    transition: opacity var(--transition-slow), transform var(--transition-slow);
     pointer-events: auto;
+    cursor: pointer;
     font-size: 0.88rem;
-    max-width: 380px;
+    max-width: min(380px, calc(100vw - 2rem));
+    word-break: break-word;
 }
 
 .toast.visible {
-    transform: translateX(0);
+    transform: translateY(0);
     opacity: 1;
 }
 
 .toast-success {
     border-left-color: var(--success);
-    background-color: rgba(28, 220, 154, 0.1);
+    background-color: #293b37;
 }
 
 .toast-error {
     border-left-color: var(--danger);
-    background-color: rgba(231, 76, 60, 0.12);
+    background-color: #412a2b;
     color: #ffd9d3;
 }
 
@@ -1018,6 +1077,10 @@ body {
     color: var(--text-muted);
 }
 
+.text-danger {
+    color: var(--danger);
+}
+
 .text-sm {
     font-size: 0.8rem;
 }
@@ -1028,6 +1091,10 @@ body {
 
 .gap-2 {
     gap: 0.5rem;
+}
+
+.mb-2 {
+    margin-bottom: 0.5rem;
 }
 
 .mb-4 {
@@ -1046,8 +1113,28 @@ body {
     margin-top: 1rem;
 }
 
+.pt-4 {
+    padding-top: 1rem;
+}
+
+.mr-4 {
+    margin-right: 1rem;
+}
+
+.push-right {
+    margin-left: auto;
+}
+
 .flex {
     display: flex;
+}
+
+.items-center {
+    align-items: center;
+}
+
+.justify-between {
+    justify-content: space-between;
 }
 
 .truncate {
@@ -1057,68 +1144,38 @@ body {
     max-width: 200px;
 }
 
-/* ─── Responsive ────────────────────────────────────────── */
-
-@media (max-width: 640px) {
-    :root {
-        --container-padding-x: 1rem;
-        --container-padding-y: 1rem;
-    }
-
-    .header {
-        flex-direction: column;
-        gap: 1rem;
-        align-items: stretch;
-    }
-
-    .form-actions {
-        flex-direction: column;
-    }
-
-    .form-actions .btn {
-        width: 100%;
-    }
-
-    .form-row {
-        flex-direction: column;
-    }
-
-    .pagination {
-        gap: 0.5rem;
-    }
-
-    .tab-nav {
-        overflow-x: auto;
-    }
-
-    .filters {
-        width: 100%;
-        justify-content: flex-start;
-    }
-
-    .filters .input-field,
-    .filters .select-field {
-        flex: 1 1 100%;
-    }
+.clipboard-buffer {
+    position: fixed;
+    opacity: 0;
+    pointer-events: none;
 }
-/* ─── RBAC & Form Grids ──────────────────────────────────── */
+
+/* ─── Form & Permissions Grids ──────────────────────────── */
 
 .form-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 1rem;
-    margin-bottom: 1.5rem;
+    margin-bottom: 0.5rem;
+}
+
+.form-grid > .form-group {
+    margin-bottom: 0;
+    min-width: 0;
+}
+
+.form-grid > .col-span-2 {
+    grid-column: 1 / -1;
 }
 
 .permissions-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-    gap: 0.75rem;
-    margin-top: 1rem;
-    padding: 1rem;
-    background-color: var(--bg-surface);
-    border-radius: var(--radius);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    padding: 0.75rem 1rem;
+    background-color: var(--bg-input);
     border: 1px solid var(--border);
+    border-radius: var(--radius);
 }
 
 /* Custom Checkbox */
@@ -1147,11 +1204,6 @@ body {
     width: 0;
 }
 
-/* A standalone toggle sitting inline in a toolbar row (e.g. "Show deleted" beside "Delete
-   Selected") reads better checkbox-after-label, like a settings switch, than the checkbox-first
-   convention every *form* checkbox above keeps (that one matches simply_ip_vault's own
-   `.checkbox-container` exactly and stays as-is). Same box, same tight spacing — only the side it
-   sits on and which edge carries the padding are mirrored. */
 .checkbox-container.checkbox-toggle {
     padding-left: 0;
     padding-right: 26px;
@@ -1179,6 +1231,11 @@ body {
     border-color: var(--accent);
 }
 
+.checkbox-container input:focus-visible ~ .checkmark {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .checkbox-container input:checked ~ .checkmark {
     background-color: var(--accent);
     border-color: var(--accent);
@@ -1202,34 +1259,6 @@ body {
     border: solid #1a1d20;
     border-width: 0 2px 2px 0;
     transform: rotate(45deg);
-}
-
-/* ─── Dynamic Arrays ────────────────────────────────────── */
-
-.form-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1rem;
-    margin-bottom: 0.5rem;
-}
-
-.form-grid > .form-group {
-    flex: 1 1 200px;
-    margin-bottom: 0;
-}
-
-.form-grid > .col-span-2 {
-    flex: 1 1 100%;
-}
-
-.permissions-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1rem;
-    padding: 0.75rem 1rem;
-    background-color: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
 }
 
 /* ─── Modals ────────────────────────────────────────────── */
@@ -1259,6 +1288,8 @@ body {
 .modal-card {
     width: 100%;
     max-width: min(clamp(560px, 46vw, 860px), calc(100vw - 2rem));
+    max-height: calc(100vh - 3rem);
+    overflow-y: auto;
     background-color: #383e45;
     border: 1px solid #565b63;
     box-shadow: var(--shadow-lg);
@@ -1275,10 +1306,6 @@ body {
     margin-top: 0.5rem;
 }
 
-/* Every modal footer packs to the bottom-right, Cancel immediately beside the primary/destructive
-   action (`[ Cancel ] [ Delete ]` / `[ Cancel ] [ Save ]`) — grouped, not split to opposite edges.
-   DOM order still carries the meaning: Cancel/Close comes first in the markup and therefore appears
-   left of Confirm/Save/Delete once packed. */
 .modal-actions {
     display: flex;
     justify-content: flex-end;
@@ -1289,7 +1316,105 @@ body {
     justify-content: flex-end;
 }
 
-/* ─── Batch Selection Actions ──────────────────────────────── */
+.modal-card-wide {
+    width: 100%;
+    max-width: min(1160px, calc(100vw - 2rem));
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.modal-card-form {
+    width: min(94vw, 820px);
+    max-width: min(clamp(720px, 58vw, 960px), calc(100vw - 2rem));
+    max-height: calc(100vh - 3rem);
+    overflow-y: auto;
+}
+
+#edit-hook-modal .modal-card-form,
+#run-hook-modal .modal-card-wide,
+#execution-modal .modal-card-wide {
+    max-width: min(1200px, calc(100vw - 2rem));
+}
+
+#tab-hooks .list-header .filters {
+    flex: 0 1 420px;
+}
+
+#secret-reveal-modal .modal-card {
+    max-width: min(clamp(580px, 48vw, 860px), calc(100vw - 2rem));
+}
+
+#tab-audit .table-scroll {
+    flex: 1 1 auto;
+    max-height: none;
+    min-height: 12rem;
+}
+
+.table-scroll .data-table th {
+    box-shadow: inset 0 -2px 0 var(--border);
+}
+
+.modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.75rem;
+}
+
+.modal-header h3 {
+    margin-bottom: 0;
+}
+
+.btn-modal-close {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    font-size: 1.4rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0.1rem 0.3rem;
+    border-radius: var(--radius);
+    transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.btn-modal-close:hover,
+.btn-modal-close:focus-visible {
+    color: var(--text-main);
+    background-color: rgba(255, 255, 255, 0.06);
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* ─── Key Deletion §6 Resolution Modal ──────────────────── */
+
+.resolution-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+}
+
+.resolution-row {
+    display: grid;
+    grid-template-columns: 1fr minmax(220px, 280px);
+    gap: 0.75rem;
+    align-items: center;
+    padding: 0.75rem 0.9rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.resolution-entity-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+/* ─── Batch Selection Actions ───────────────────────────── */
 
 .batch-actions {
     display: flex;
@@ -1300,12 +1425,7 @@ body {
     margin-bottom: 0.75rem;
 }
 
-/* ─── Universal Checkbox Theming ───────────────────────────── */
-/* Applies to any bare <input type="checkbox"> that isn't wrapped in a
-   .checkbox-container (e.g. table row-selection checkboxes). The rules above
-   for ".checkbox-container input" have higher specificity and keep winning for
-   the existing label-wrapped checkboxes, so the two styles coexist without
-   conflict. */
+/* ─── Universal Checkbox Theming ────────────────────────── */
 
 input[type="checkbox"] {
     appearance: none;
@@ -1357,30 +1477,6 @@ input[type="checkbox"]:indeterminate::after {
     width: 10px;
     height: 2px;
     background-color: #1a1d20;
-}
-
-/* ─── Permission Badge Revoke Button ───────────────────────── */
-
-.badge-group {
-    gap: 0.4rem;
-}
-
-.badge-revoke {
-    background: transparent;
-    border: none;
-    color: inherit;
-    font-size: 0.95em;
-    line-height: 1;
-    padding: 0;
-    margin: 0;
-    cursor: pointer;
-    opacity: 0.6;
-    transition: opacity var(--transition-fast), color var(--transition-fast);
-}
-
-.badge-revoke:hover {
-    opacity: 1;
-    color: var(--danger);
 }
 
 /* ─── Header Actions ────────────────────────────────────── */
@@ -1482,8 +1578,6 @@ input[type="checkbox"]:indeterminate::after {
     margin-bottom: 0.3rem;
 }
 
-/* Long or wide hook output scrolls inside its own box rather than stretching
-   the surrounding card (and, on a phone, the whole page) sideways. */
 .output-block {
     background-color: var(--bg-input);
     border: 1px solid var(--border);
@@ -1531,67 +1625,7 @@ input[type="checkbox"]:indeterminate::after {
     word-break: break-word;
 }
 
-/* ─── Wide Modals (execution detail, parameter editor, hook config) ──── */
-
-.modal-card-wide {
-    width: 100%;
-    max-width: min(1160px, calc(100vw - 2rem));
-    max-height: 90vh;
-    overflow-y: auto;
-}
-
-.modal-card-form {
-    width: 100%;
-    max-width: min(clamp(720px, 58vw, 960px), calc(100vw - 2rem));
-    max-height: calc(100vh - 3rem);
-    overflow-y: auto;
-}
-
-#hook-modal .modal-card-form,
-#edit-hook-modal .modal-card-form,
-#run-hook-modal .modal-card-wide,
-#execution-detail-modal .modal-card-wide {
-    max-width: min(1200px, calc(100vw - 2rem));
-}
-
-#tab-hooks .list-header .filters {
-    flex: 0 1 420px;
-}
-
-#secret-reveal-modal .modal-card {
-    max-width: min(clamp(720px, 52vw, 900px), calc(100vw - 2rem));
-}
-
-#tab-audit .table-scroll {
-    flex: 1 1 auto;
-    max-height: none;
-    min-height: 12rem;
-}
-
-.table-scroll .data-table th {
-    box-shadow: inset 0 -2px 0 var(--border);
-}
-
-/* ─── Spacing Utilities ─────────────────────────────────── */
-
-.pt-4 {
-    padding-top: 1rem;
-}
-
-.mr-4 {
-    margin-right: 1rem;
-}
-
-/* Pushes itself (and every sibling after it) to the right edge of a flex row — used in
-   `.batch-actions` to separate a leading primary action (e.g. "Create Hook") from a trailing
-   group of secondary controls (a view toggle, a batch-delete button) without a second wrapper. */
-.push-right {
-    margin-left: auto;
-}
-
 /* ─── Identity Pill (header) ────────────────────────────── */
-/* Replaces the old plain-text "name (prefix...) · Master" string with a compact badge, so "who am
-   I signed in as" reads at a glance rather than as a sentence to parse. */
 
 .identity-pill {
     display: inline-flex;
@@ -1641,7 +1675,7 @@ input[type="checkbox"]:indeterminate::after {
     font-size: 0.75rem;
 }
 
-/* ─── Hook Auth Mode: row, hint, and mode-dependent groups ─ */
+/* ─── Hook Auth Mode ────────────────────────────────────── */
 
 .auth-mode-row {
     display: flex;
@@ -1659,8 +1693,6 @@ input[type="checkbox"]:indeterminate::after {
     gap: 0.5rem;
 }
 
-/* A one-line summary of what the selected mode actually sends/accepts, swapped in on `change` —
-   see `syncHookAuthFields`. Shares `.field-hint`'s type treatment with the rest of the form. */
 .field-hint,
 .auth-mode-hint {
     color: var(--text-muted);
@@ -1677,8 +1709,6 @@ input[type="checkbox"]:indeterminate::after {
     font-style: normal;
 }
 
-/* The "?" trigger that opens the auth-help drawer — deliberately tiny and circular, sitting inline
-   with the label rather than competing with the primary form actions for attention. */
 .btn-help-trigger {
     display: inline-flex;
     align-items: center;
@@ -1700,45 +1730,11 @@ input[type="checkbox"]:indeterminate::after {
 .btn-help-trigger:focus-visible {
     border-color: var(--highlight);
     color: var(--highlight);
-    outline: none;
+    outline: 2px solid var(--highlight);
+    outline-offset: 1px;
 }
 
-/* ─── Modal Header (title + × close) ────────────────────── */
-/* Only the modals with enough content to want an explicit dismiss target beyond a footer button use
-   this — the confirm modal and the simpler edit forms keep their bare `<h3>`. */
-
-.modal-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    margin-bottom: 0.75rem;
-}
-
-.modal-header h3 {
-    margin-bottom: 0;
-}
-
-.btn-modal-close {
-    background: none;
-    border: none;
-    color: var(--text-muted);
-    font-size: 1.4rem;
-    line-height: 1;
-    cursor: pointer;
-    padding: 0.1rem 0.3rem;
-    border-radius: var(--radius);
-    transition: color var(--transition-fast), background-color var(--transition-fast);
-}
-
-.btn-modal-close:hover,
-.btn-modal-close:focus-visible {
-    color: var(--text-main);
-    background-color: rgba(255, 255, 255, 0.06);
-    outline: none;
-}
-
-/* ─── Side Drawer (auth-mode help) ──────────────────────── */
+/* ─── Side Drawers ──────────────────────────────────────── */
 
 .drawer-backdrop {
     position: fixed;
@@ -1800,10 +1796,21 @@ input[type="checkbox"]:indeterminate::after {
     gap: 1.5rem;
 }
 
+.side-drawer-body h4 {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 0.5rem;
+}
+
 .help-section h4 {
     font-size: 0.9rem;
     font-weight: 600;
     color: var(--text-main);
+    text-transform: none;
+    letter-spacing: normal;
     margin-bottom: 0.5rem;
 }
 
@@ -1858,7 +1865,7 @@ input[type="checkbox"]:indeterminate::after {
     color: var(--accent);
 }
 
-/* ─── Trashed Hook Rows (soft-delete view) ──────────────── */
+/* ─── Trashed Hook Rows ─────────────────────────────────── */
 
 .row-deleted {
     opacity: 0.7;
@@ -1870,15 +1877,6 @@ input[type="checkbox"]:indeterminate::after {
 
 /* ─── Key Lineage Drawer ────────────────────────────────── */
 
-.side-drawer-body h4 {
-    font-size: 0.85rem;
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 0.5rem;
-}
-
 .lineage-row {
     display: flex;
     align-items: center;
@@ -1889,6 +1887,16 @@ input[type="checkbox"]:indeterminate::after {
     border-bottom: 1px solid var(--border);
 }
 
+.lineage-depth-0 { padding-left: 0; }
+.lineage-depth-1 { padding-left: 1.25rem; }
+.lineage-depth-2 { padding-left: 2.5rem; }
+.lineage-depth-3 { padding-left: 3.75rem; }
+.lineage-depth-4 { padding-left: 5rem; }
+.lineage-depth-5 { padding-left: 6.25rem; }
+.lineage-depth-6 { padding-left: 7.5rem; }
+.lineage-depth-7 { padding-left: 8.75rem; }
+.lineage-depth-8 { padding-left: 10rem; }
+
 .lineage-connector {
     color: var(--text-muted);
 }
@@ -1898,7 +1906,8 @@ input[type="checkbox"]:indeterminate::after {
     color: var(--accent);
 }
 
-/* ─── Top Bar & Header Unification ─────────────────────── */
+/* ─── Sticky Top Bar & Datetime Inputs ──────────────────── */
+
 .top-bar {
     position: sticky;
     top: 0;
@@ -1906,27 +1915,13 @@ input[type="checkbox"]:indeterminate::after {
     background-color: var(--bg-main);
     margin: calc(-1 * var(--container-padding-y)) calc(-1 * var(--container-padding-x)) 0;
     padding: var(--container-padding-y) var(--container-padding-x) 0;
-    transition: transform var(--transition-base), box-shadow var(--transition-base);
+    transition: box-shadow var(--transition-base);
 }
 
 .top-bar.stuck {
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
 }
 
-.list-header {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 1rem;
-    gap: 0.75rem;
-}
-
-.list-header h2 {
-    margin-bottom: 0;
-}
-
-/* Dark color-scheme & calendar icon contrast for datetime-local filters. */
 input[type="datetime-local"] {
     color-scheme: dark;
 }
@@ -1936,81 +1931,73 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
     cursor: pointer;
 }
 
-.key-reveal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    margin-bottom: 0.35rem;
-}
+/* ─── Responsive (Mobile <= 640px) ───────────────────────── */
 
-.key-reveal-header .key-reveal-label {
-    margin-bottom: 0;
-}
+@media (max-width: 640px) {
+    :root {
+        --container-padding-x: 1rem;
+        --container-padding-y: 1rem;
+    }
 
-.copy-compact-btn {
-    padding: 0.2rem 0.55rem;
-    font-size: 0.75rem;
-    line-height: 1.3;
-    flex: 0 0 auto;
-}
+    .header {
+        flex-direction: column;
+        gap: 1rem;
+        align-items: stretch;
+    }
 
-/* ─── Key Tier Badges ──────────────────────────────────── */
-.badge-tier {
-    background-color: rgba(189, 195, 199, 0.1);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
-}
+    .form-grid,
+    .resolution-row {
+        grid-template-columns: 1fr;
+    }
 
-.badge-tier-master {
-    background-color: rgba(28, 220, 154, 0.15);
-    color: var(--accent);
-    border: 1px solid rgba(28, 220, 154, 0.4);
-}
+    .form-actions {
+        flex-direction: column;
+    }
 
-.badge-tier-parent {
-    background-color: rgba(61, 174, 233, 0.14);
-    color: var(--highlight);
-    border: 1px solid rgba(61, 174, 233, 0.4);
-}
+    .form-actions .btn {
+        width: 100%;
+    }
 
-.badge-tier-daughter {
-    background-color: rgba(189, 195, 199, 0.1);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
-}
+    .form-row {
+        flex-direction: column;
+    }
 
-/* ─── Harmonized Audit Log Action Badges ─────────────────── */
-.badge-action-create {
-    background-color: rgba(34, 197, 94, 0.15);
-    color: #4ade80;
-    border: 1px solid rgba(34, 197, 94, 0.35);
-}
+    .pagination {
+        gap: 0.5rem;
+    }
 
-.badge-action-delete,
-.badge-danger {
-    background-color: rgba(239, 68, 68, 0.15);
-    color: #f87171;
-    border: 1px solid rgba(239, 68, 68, 0.35);
-}
+    .tab-nav {
+        overflow-x: auto;
+    }
 
-.badge-action-update,
-.badge-warning {
-    background-color: rgba(245, 158, 11, 0.15);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.35);
-}
+    .hooks-header-controls,
+    .filters {
+        width: 100%;
+        justify-content: flex-start;
+    }
 
-.badge-action-execute,
-.badge-info,
-.badge-highlight {
-    background-color: rgba(59, 130, 246, 0.15);
-    color: #60a5fa;
-    border: 1px solid rgba(59, 130, 246, 0.35);
-}
+    .filters .input-field,
+    .filters .select-field {
+        flex: 1 1 100%;
+    }
 
-.badge-action-auth {
-    background-color: rgba(168, 85, 247, 0.15);
-    color: #c084fc;
-    border: 1px solid rgba(168, 85, 247, 0.35);
+    .modal-overlay {
+        padding: 0.75rem;
+    }
+
+    .modal-card,
+    .modal-card-wide,
+    .modal-card-form {
+        max-width: calc(100vw - 1.5rem);
+    }
+
+    .toast-container {
+        top: 1rem;
+        right: 1rem;
+        left: 1rem;
+    }
+
+    .toast {
+        max-width: 100%;
+    }
 }

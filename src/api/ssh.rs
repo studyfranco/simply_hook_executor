@@ -50,7 +50,8 @@ use axum::{
 };
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, SqlErr,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -65,21 +66,109 @@ use crate::extract::{StrictJson, StrictPath};
 use crate::middleware::ClientIp;
 use crate::state::AppState;
 
-use super::support::{create_audit_log, format_reference};
+use super::support::{
+    create_audit_log, format_reference, load_id_name_map, map_unique_conflict, non_empty,
+    require_non_empty, seal_secret, select_col, select_cols,
+};
+
+/// Enforces global SSH management standing (`is_master || can_manage_ssh`) before any database
+/// lookup so callers lacking SSH authority cannot probe target or credential UUIDs via `404` vs
+/// `403`.
+fn guard_ssh_manage_standing(key: &api_key::Model) -> Result<(), AppError> {
+    if !key.is_master && !key.can_manage_ssh {
+        return Err(AppError::Forbidden("Permission denied".to_owned()));
+    }
+    Ok(())
+}
+
+/// Checks global SSH management standing prior to credential lookup, then loads the credential and
+/// enforces Master-or-owner authorization.
+async fn load_managed_ssh_credential(
+    db: &sea_orm::DatabaseConnection,
+    key: &api_key::Model,
+    id: Uuid,
+    _forbidden_message: &str,
+) -> Result<ssh_credential::Model, AppError> {
+    guard_ssh_manage_standing(key)?;
+    let model = SshCredential::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !key.is_master && model.owner_key_id != Some(key.id) {
+        return Err(AppError::NotFound);
+    }
+    Ok(model)
+}
+
+/// Checks global SSH management standing prior to target lookup, then loads the target and
+/// enforces Master-or-owner authorization (returning `404` for out-of-scope targets per §4).
+async fn load_managed_ssh_target(
+    db: &sea_orm::DatabaseConnection,
+    key: &api_key::Model,
+    id: Uuid,
+    _forbidden_message: &str,
+) -> Result<ssh_target::Model, AppError> {
+    guard_ssh_manage_standing(key)?;
+    let target = SshTarget::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !key.is_master && target.owner_key_id != Some(key.id) {
+        return Err(AppError::NotFound);
+    }
+    Ok(target)
+}
+
+async fn load_owned_credential_name(
+    db: &sea_orm::DatabaseConnection,
+    key: &api_key::Model,
+    credential_id: Uuid,
+) -> Result<String, AppError> {
+    let (name, owner_key_id): (String, Option<Uuid>) = SshCredential::find_by_id(credential_id)
+        .select_only()
+        .columns([
+            ssh_credential::Column::Name,
+            ssh_credential::Column::OwnerKeyId,
+        ])
+        .into_tuple()
+        .one(db)
+        .await?
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "credential_id does not name an existing SSH credential".to_owned(),
+            )
+        })?;
+    if !key.is_master && owner_key_id != Some(key.id) {
+        tracing::warn!(
+            actor_key_id = %key.id,
+            %credential_id,
+            ?owner_key_id,
+            "Rejected SSH target credential reference for unowned credential"
+        );
+        return Err(AppError::InvalidInput(
+            "credential_id does not name an existing SSH credential".to_owned(),
+        ));
+    }
+    Ok(name)
+}
 
 /// Bound on how long a connectivity test or fingerprint fetch may take. Independent of any hook's
 /// own `default_timeout_seconds` — neither operation runs a command, so a hook's execution budget
 /// has no bearing on it.
 const SSH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Seals `plaintext` for storage, mapping a cipher failure to [`AppError::Internal`] — the same
-/// judgment call [`super::hooks::validate_and_seal_hmac_secret`] makes for the identical failure
-/// mode: an encryption failure is a server condition, never something the caller's request caused.
-fn seal_secret(cipher: &SecretCipher, plaintext: &str) -> Result<String, AppError> {
-    cipher.seal(plaintext).map_err(|e| {
-        tracing::error!("Failed to seal an SSH credential secret: {e}");
-        AppError::Internal
-    })
+fn set_trimmed(
+    changes: &mut Vec<String>,
+    field: &str,
+    raw: Option<String>,
+    target: &mut sea_orm::ActiveValue<String>,
+) -> Result<(), AppError> {
+    if let Some(val) = raw {
+        let trimmed = require_non_empty(&val, &format!("{field} must not be empty"))?;
+        changes.push(format!("{field}={trimmed}"));
+        *target = Set(trimmed);
+    }
+    Ok(())
 }
 
 /// Resolves one secret field's effective sealed value for an update: a supplied value is sealed
@@ -92,19 +181,17 @@ fn effective_sealed_secret(
 ) -> Result<Option<String>, AppError> {
     match payload_value {
         Some("") => Ok(None),
-        Some(raw) => seal_secret(cipher, raw).map(Some),
+        Some(raw) => seal_secret(cipher, raw, "an SSH credential secret").map(Some),
         None => Ok(existing_sealed.map(str::to_owned)),
     }
 }
 
 /// Validates a TCP port number.
-fn validate_port(port: i32) -> Result<(), AppError> {
-    if !(1..=65535).contains(&port) {
-        return Err(AppError::InvalidInput(
-            "port must be between 1 and 65535".to_owned(),
-        ));
-    }
-    Ok(())
+fn validate_port(port: i32) -> Result<u16, AppError> {
+    u16::try_from(port)
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| AppError::InvalidInput("port must be between 1 and 65535".to_owned()))
 }
 
 /// Validates that a host key fingerprint is at least shaped like one: `SHA256:<base64>`, exactly as
@@ -173,6 +260,8 @@ pub struct UpdateSshCredentialPayload {
     pub passphrase: Option<String>,
     /// New password. Send `""` to clear it (refused while the effective `auth_type` is `PASSWORD`).
     pub password: Option<String>,
+    /// New owner (`RBAC_MODEL.md` §3: master-only).
+    pub owner_key_id: Option<Uuid>,
 }
 
 /// Flags serialized as top-level fields on the enclosing response.
@@ -236,56 +325,48 @@ pub(crate) async fn create_ssh_credential(
     Extension(client_ip): Extension<ClientIp>,
     StrictJson(payload): StrictJson<CreateSshCredentialPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
+    guard_ssh_manage_standing(&key)?;
 
-    let name = payload.name.trim().to_owned();
-    if name.is_empty() {
-        return Err(AppError::InvalidInput("name is required".to_owned()));
-    }
+    let name = require_non_empty(&payload.name, "name is required")?;
 
     // Only the field(s) the chosen mode actually uses are ever sealed and stored — a `password`
     // supplied alongside `auth_type: KEY` is silently ignored, the same "accepted but irrelevant"
     // treatment `super::hooks::CreateHookPayload::hmac_secret` gives a secret sent for a hook that
     // is not `HMAC_ONLY`.
+    let seal_required = |val: Option<&str>, msg: &str| {
+        let raw = val
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::InvalidInput(msg.to_owned()))?;
+        seal_secret(&state.cipher, raw, "an SSH credential secret")
+    };
     let (encrypted_private_key, encrypted_passphrase, encrypted_password) = match payload.auth_type
     {
         SshAuthType::Key => {
-            let private_key = payload
-                .private_key
+            let key_sealed = seal_required(
+                payload.private_key.as_deref(),
+                "private_key is required when auth_type is KEY",
+            )?;
+            let pass_sealed = payload
+                .passphrase
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::InvalidInput(
-                        "private_key is required when auth_type is KEY".to_owned(),
-                    )
-                })?;
-            let sealed_key = seal_secret(&state.cipher, private_key)?;
-            let sealed_passphrase = match payload.passphrase.as_deref().filter(|s| !s.is_empty()) {
-                Some(p) => Some(seal_secret(&state.cipher, p)?),
-                None => None,
-            };
-            (Some(sealed_key), sealed_passphrase, None)
+                .map(|p| seal_secret(&state.cipher, p, "an SSH credential secret"))
+                .transpose()?;
+            (Some(key_sealed), pass_sealed, None)
         }
-        SshAuthType::Password => {
-            let password = payload
-                .password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::InvalidInput(
-                        "password is required when auth_type is PASSWORD".to_owned(),
-                    )
-                })?;
-            (None, None, Some(seal_secret(&state.cipher, password)?))
-        }
+        SshAuthType::Password => (
+            None,
+            None,
+            Some(seal_required(
+                payload.password.as_deref(),
+                "password is required when auth_type is PASSWORD",
+            )?),
+        ),
     };
 
-    let id = Uuid::new_v4();
     let now = crate::time_serde::now_utc();
     let model = ssh_credential::ActiveModel {
-        id: Set(id),
+        id: Set(Uuid::new_v4()),
         name: Set(name.clone()),
         auth_type: Set(payload.auth_type),
         encrypted_private_key: Set(encrypted_private_key),
@@ -295,33 +376,24 @@ pub(crate) async fn create_ssh_credential(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    if let Err(err) = SshCredential::insert(model).exec(&state.db).await {
-        if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
-            return Err(AppError::Conflict(format!(
-                "An SSH credential named '{name}' already exists"
-            )));
-        }
-        return Err(err.into());
-    }
+    let created = map_unique_conflict(model.insert(&state.db).await, || {
+        format!("An SSH credential named '{name}' already exists")
+    })?;
 
     create_audit_log(
         &state.db,
         &key,
         client_ip.0,
         "SSH_CREDENTIAL_CREATE",
-        Some(name.clone()),
+        Some(created.name.clone()),
         Some(format!(
             "Created SSH credential {} ({:?})",
-            format_reference(&name, id),
-            payload.auth_type
+            format_reference(&created.name, created.id),
+            created.auth_type
         )),
     )
     .await?;
 
-    let created = SshCredential::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::Internal)?;
     Ok(Json(build_credential_view(&key, created)))
 }
 
@@ -330,9 +402,7 @@ pub(crate) async fn list_ssh_credentials(
     State(state): State<AppState>,
     Extension(key): Extension<api_key::Model>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
+    guard_ssh_manage_standing(&key)?;
     let query = if key.is_master {
         SshCredential::find()
     } else {
@@ -356,9 +426,7 @@ pub(crate) async fn get_ssh_credential(
     Extension(key): Extension<api_key::Model>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
+    guard_ssh_manage_standing(&key)?;
     let model = SshCredential::find_by_id(id)
         .one(&state.db)
         .await?
@@ -377,18 +445,21 @@ pub(crate) async fn update_ssh_credential(
     StrictPath(id): StrictPath<Uuid>,
     StrictJson(payload): StrictJson<UpdateSshCredentialPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-    let model = SshCredential::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && model.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the credential owner can manage this SSH credential".to_owned(),
-        ));
-    }
+    let model = load_managed_ssh_credential(
+        &state.db,
+        &key,
+        id,
+        "Only master or the credential owner can manage this SSH credential",
+    )
+    .await?;
+
+    let requested_owner = super::guards::resolve_requested_owner_key_id(
+        &state.db,
+        &key,
+        payload.owner_key_id,
+        "an SSH credential's",
+    )
+    .await?;
 
     let effective_auth_type = payload.auth_type.unwrap_or(model.auth_type);
     // Whichever field the *other* mode used is unconditionally cleared, not carried over — the same
@@ -435,14 +506,7 @@ pub(crate) async fn update_ssh_credential(
 
     let mut changes: Vec<String> = Vec::new();
     let mut active: ssh_credential::ActiveModel = model.into();
-    if let Some(name) = payload.name {
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(AppError::InvalidInput("name must not be empty".to_owned()));
-        }
-        changes.push(format!("name={trimmed}"));
-        active.name = Set(trimmed);
-    }
+    set_trimmed(&mut changes, "name", payload.name, &mut active.name)?;
     if payload.auth_type.is_some() {
         changes.push(format!("auth_type={effective_auth_type:?}"));
     }
@@ -453,17 +517,15 @@ pub(crate) async fn update_ssh_credential(
     if payload.private_key.is_some() || payload.passphrase.is_some() || payload.password.is_some() {
         changes.push("secret material".to_owned());
     }
+    if let Some(owner) = requested_owner {
+        changes.push(format!("owner_key_id={owner}"));
+        active.owner_key_id = Set(Some(owner));
+    }
     active.updated_at = Set(crate::time_serde::now_utc());
 
-    let updated = match active.update(&state.db).await {
-        Ok(m) => m,
-        Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            return Err(AppError::Conflict(
-                "Another SSH credential already uses that name".to_owned(),
-            ));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let updated = map_unique_conflict(active.update(&state.db).await, || {
+        "Another SSH credential already uses that name".to_owned()
+    })?;
 
     create_audit_log(
         &state.db,
@@ -489,29 +551,25 @@ pub(crate) async fn delete_ssh_credential(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-    let model = SshCredential::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && model.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the credential owner can delete this SSH credential".to_owned(),
-        ));
-    }
+    let model = load_managed_ssh_credential(
+        &state.db,
+        &key,
+        id,
+        "Only master or the credential owner can delete this SSH credential",
+    )
+    .await?;
 
-    let blocking = SshTarget::find()
-        .filter(ssh_target::Column::CredentialId.eq(id))
-        .all(&state.db)
-        .await?;
+    let blocking = select_cols::<SshTarget, String>(
+        &state.db,
+        ssh_target::Column::Name,
+        ssh_target::Column::CredentialId.eq(id),
+    )
+    .await?;
     if !blocking.is_empty() {
-        let names: Vec<String> = blocking.iter().map(|t| t.name.clone()).collect();
         return Err(AppError::Conflict(format!(
             "Cannot delete SSH credential '{}': still used by target(s): {}",
             model.name,
-            names.join(", ")
+            blocking.join(", ")
         )));
     }
 
@@ -575,6 +633,8 @@ pub struct UpdateSshTargetPayload {
     /// New pinned fingerprint. Send `""` to unpin (refuses every future connection until a new one
     /// is set).
     pub host_key_fingerprint: Option<String>,
+    /// New owner (`RBAC_MODEL.md` §3: master-only).
+    pub owner_key_id: Option<Uuid>,
 }
 
 /// An SSH target plus the resolved name of the credential it authenticates with, so a listing needs
@@ -611,28 +671,29 @@ pub struct SshTargetView {
     pub updated_at: time::PrimitiveDateTime,
 }
 
-async fn build_target_view(
+async fn fetch_credential_name(
     db: &sea_orm::DatabaseConnection,
+    credential_id: Uuid,
+) -> Result<String, AppError> {
+    // `credential_id` cannot dangle in practice (`ON DELETE RESTRICT`), but degrading to
+    // `(unknown)` avoids ever panicking on inconsistent rows.
+    Ok(select_col::<SshCredential, String>(
+        db,
+        ssh_credential::Column::Name,
+        ssh_credential::Column::Id.eq(credential_id),
+    )
+    .await?
+    .unwrap_or_else(|| "(unknown)".to_owned()))
+}
+
+fn make_target_view(
     key: &api_key::Model,
     model: ssh_target::Model,
-) -> Result<SshTargetView, AppError> {
-    // `credential_id` cannot dangle in practice (`ON DELETE RESTRICT`), but this reads the row
-    // fresh rather than assuming that, so a `None` here degrades to a label instead of a panic if it
-    // ever somehow did.
-    let credential_name = SshCredential::find_by_id(model.credential_id)
-        .one(db)
-        .await?
-        .map_or_else(|| "(unknown)".to_owned(), |c| c.name);
+    credential_name: String,
+    can_use_in_hook: bool,
+) -> SshTargetView {
     let is_owner = key.is_master || model.owner_key_id == Some(key.id);
-    let can_use_in_hook = if is_owner {
-        true
-    } else {
-        ApiKeySshTargetPermission::find_by_id((key.id, model.id))
-            .one(db)
-            .await?
-            .is_some_and(|p| p.can_use_in_hook)
-    };
-    Ok(SshTargetView {
+    SshTargetView {
         id: model.id,
         name: model.name,
         host: model.host,
@@ -646,7 +707,7 @@ async fn build_target_view(
         can_use_in_hook,
         created_at: model.created_at,
         updated_at: model.updated_at,
-    })
+    }
 }
 
 /// Handles `POST /api/ssh-targets`.
@@ -656,83 +717,50 @@ pub(crate) async fn create_ssh_target(
     Extension(client_ip): Extension<ClientIp>,
     StrictJson(payload): StrictJson<CreateSshTargetPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
+    guard_ssh_manage_standing(&key)?;
 
-    let name = payload.name.trim().to_owned();
-    if name.is_empty() {
-        return Err(AppError::InvalidInput("name is required".to_owned()));
-    }
-    let host = payload.host.trim().to_owned();
-    if host.is_empty() {
-        return Err(AppError::InvalidInput("host is required".to_owned()));
-    }
-    let username = payload.username.trim().to_owned();
-    if username.is_empty() {
-        return Err(AppError::InvalidInput("username is required".to_owned()));
-    }
+    let name = require_non_empty(&payload.name, "name is required")?;
+    let host = require_non_empty(&payload.host, "host is required")?;
+    let username = require_non_empty(&payload.username, "username is required")?;
     let port = payload.port.unwrap_or(22);
     validate_port(port)?;
     if let Some(fingerprint) = &payload.host_key_fingerprint {
         validate_host_key_fingerprint(fingerprint)?;
     }
-    let credential = SshCredential::find_by_id(payload.credential_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            AppError::InvalidInput(
-                "credential_id does not name an existing SSH credential".to_owned(),
-            )
-        })?;
+    let credential_name =
+        load_owned_credential_name(&state.db, &key, payload.credential_id).await?;
 
-    if !key.is_master && credential.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "You do not own this SSH credential".to_owned(),
-        ));
-    }
-
-    let id = Uuid::new_v4();
     let now = crate::time_serde::now_utc();
     let model = ssh_target::ActiveModel {
-        id: Set(id),
+        id: Set(Uuid::new_v4()),
         name: Set(name.clone()),
         host: Set(host.clone()),
         port: Set(port),
         username: Set(username.clone()),
         credential_id: Set(payload.credential_id),
-        host_key_fingerprint: Set(payload.host_key_fingerprint.clone()),
+        host_key_fingerprint: Set(payload.host_key_fingerprint),
         owner_key_id: Set(Some(key.id)),
         created_at: Set(now),
         updated_at: Set(now),
     };
-    if let Err(err) = SshTarget::insert(model).exec(&state.db).await {
-        if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
-            return Err(AppError::Conflict(format!(
-                "An SSH target named '{name}' already exists"
-            )));
-        }
-        return Err(err.into());
-    }
+    let created = map_unique_conflict(model.insert(&state.db).await, || {
+        format!("An SSH target named '{name}' already exists")
+    })?;
 
     create_audit_log(
         &state.db,
         &key,
         client_ip.0,
         "SSH_TARGET_CREATE",
-        Some(name.clone()),
+        Some(created.name.clone()),
         Some(format!(
             "Created SSH target {} -> {username}@{host}:{port}",
-            format_reference(&name, id)
+            format_reference(&created.name, created.id)
         )),
     )
     .await?;
 
-    let created = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::Internal)?;
-    Ok(Json(build_target_view(&state.db, &key, created).await?))
+    Ok(Json(make_target_view(&key, created, credential_name, true)))
 }
 
 /// Handles `GET /api/ssh-targets`.
@@ -743,97 +771,47 @@ pub(crate) async fn list_ssh_targets(
     if !key.is_master && !key.can_manage_ssh && !key.can_manage_hooks {
         return Err(AppError::Forbidden("Permission denied".to_owned()));
     }
-    let models = if key.is_master {
-        SshTarget::find()
-            .order_by_asc(ssh_target::Column::Name)
-            .all(&state.db)
-            .await?
-    } else {
-        let owned = SshTarget::find()
-            .filter(ssh_target::Column::OwnerKeyId.eq(key.id))
-            .all(&state.db)
-            .await?;
-        let permitted_grants = ApiKeySshTargetPermission::find()
-            .filter(api_key_ssh_target_permission::Column::ApiKeyId.eq(key.id))
-            .filter(api_key_ssh_target_permission::Column::CanUseInHook.eq(true))
-            .all(&state.db)
-            .await?;
-        let permitted_target_ids: Vec<Uuid> = permitted_grants
-            .into_iter()
-            .map(|g| g.ssh_target_id)
-            .collect();
-        let permitted = if permitted_target_ids.is_empty() {
-            Vec::new()
-        } else {
-            SshTarget::find()
-                .filter(ssh_target::Column::Id.is_in(permitted_target_ids))
-                .all(&state.db)
-                .await?
-        };
-        let mut all = owned;
-        for p in permitted {
-            if !all.iter().any(|t| t.id == p.id) {
-                all.push(p);
-            }
+    let mut q = SshTarget::find().order_by_asc(ssh_target::Column::Name);
+    if !key.is_master {
+        let permitted = select_cols::<ApiKeySshTargetPermission, Uuid>(
+            &state.db,
+            api_key_ssh_target_permission::Column::SshTargetId,
+            Condition::all()
+                .add(api_key_ssh_target_permission::Column::ApiKeyId.eq(key.id))
+                .add(api_key_ssh_target_permission::Column::CanUseInHook.eq(true)),
+        )
+        .await?;
+        let mut cond = Condition::any().add(ssh_target::Column::OwnerKeyId.eq(key.id));
+        if !permitted.is_empty() {
+            cond = cond.add(ssh_target::Column::Id.is_in(permitted));
         }
-        all.sort_by(|a, b| a.name.cmp(&b.name));
-        all
-    };
+        q = q.filter(cond);
+    }
+    let models = q.all(&state.db).await?;
     if models.is_empty() {
         return Ok(Json(Vec::<SshTargetView>::new()));
     }
 
-    let cred_ids: Vec<Uuid> = models.iter().map(|m| m.credential_id).collect();
-    let credentials: std::collections::HashMap<Uuid, String> = SshCredential::find()
-        .filter(ssh_credential::Column::Id.is_in(cred_ids))
-        .all(&state.db)
-        .await?
+    let credentials = load_id_name_map::<SshCredential>(
+        &state.db,
+        ssh_credential::Column::Id,
+        ssh_credential::Column::Name,
+        models.iter().map(|m| m.credential_id),
+    )
+    .await?;
+
+    // Every target returned above is either owned by `key` (or master), or selected via an
+    // explicit `can_use_in_hook = true` grant.
+    let views = models
         .into_iter()
-        .map(|c| (c.id, c.name))
-        .collect();
-
-    let target_ids: Vec<Uuid> = models.iter().map(|m| m.id).collect();
-    let target_perms: std::collections::HashMap<Uuid, bool> = if key.is_master {
-        std::collections::HashMap::new()
-    } else {
-        ApiKeySshTargetPermission::find()
-            .filter(api_key_ssh_target_permission::Column::ApiKeyId.eq(key.id))
-            .filter(api_key_ssh_target_permission::Column::SshTargetId.is_in(target_ids))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|p| (p.ssh_target_id, p.can_use_in_hook))
-            .collect()
-    };
-
-    let mut views = Vec::with_capacity(models.len());
-    for model in models {
-        let credential_name = credentials
-            .get(&model.credential_id)
-            .cloned()
-            .unwrap_or_else(|| "(unknown)".to_owned());
-        let is_owner = key.is_master || model.owner_key_id == Some(key.id);
-        let can_use_in_hook = if is_owner {
-            true
-        } else {
-            target_perms.get(&model.id).copied().unwrap_or(false)
-        };
-        views.push(SshTargetView {
-            id: model.id,
-            name: model.name,
-            host: model.host,
-            port: model.port,
-            username: model.username,
-            credential_id: model.credential_id,
-            credential_name,
-            host_key_fingerprint: model.host_key_fingerprint,
-            owner_key_id: model.owner_key_id,
-            is_owner,
-            can_use_in_hook,
-            created_at: model.created_at,
-            updated_at: model.updated_at,
-        });
-    }
+        .map(|model| {
+            let credential_name = credentials
+                .get(&model.credential_id)
+                .cloned()
+                .unwrap_or_else(|| "(unknown)".to_owned());
+            make_target_view(&key, model, credential_name, true)
+        })
+        .collect::<Vec<_>>();
     Ok(Json(views))
 }
 
@@ -851,15 +829,21 @@ pub(crate) async fn get_ssh_target(
         .await?
         .ok_or(AppError::NotFound)?;
     if !key.is_master && model.owner_key_id != Some(key.id) {
-        let has_perm = ApiKeySshTargetPermission::find_by_id((key.id, id))
-            .one(&state.db)
-            .await?
-            .is_some_and(|p| p.can_use_in_hook);
+        let has_perm = select_col::<ApiKeySshTargetPermission, bool>(
+            &state.db,
+            api_key_ssh_target_permission::Column::CanUseInHook,
+            Condition::all()
+                .add(api_key_ssh_target_permission::Column::ApiKeyId.eq(key.id))
+                .add(api_key_ssh_target_permission::Column::SshTargetId.eq(id)),
+        )
+        .await?
+        .is_some_and(|can| can);
         if !has_perm {
             return Err(AppError::NotFound);
         }
     }
-    Ok(Json(build_target_view(&state.db, &key, model).await?))
+    let credential_name = fetch_credential_name(&state.db, model.credential_id).await?;
+    Ok(Json(make_target_view(&key, model, credential_name, true)))
 }
 
 /// Handles `PUT /api/ssh-targets/{id}`.
@@ -870,18 +854,21 @@ pub(crate) async fn update_ssh_target(
     StrictPath(id): StrictPath<Uuid>,
     StrictJson(payload): StrictJson<UpdateSshTargetPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-    let model = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && model.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can manage this SSH target".to_owned(),
-        ));
-    }
+    let model = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can manage this SSH target",
+    )
+    .await?;
+
+    let requested_owner = super::guards::resolve_requested_owner_key_id(
+        &state.db,
+        &key,
+        payload.owner_key_id,
+        "an SSH target's",
+    )
+    .await?;
 
     if let Some(port) = payload.port {
         validate_port(port)?;
@@ -891,33 +878,22 @@ pub(crate) async fn update_ssh_target(
     {
         validate_host_key_fingerprint(fingerprint)?;
     }
-    if let Some(credential_id) = payload.credential_id {
-        let cred = SshCredential::find_by_id(credential_id)
-            .one(&state.db)
-            .await?
-            .ok_or_else(|| {
-                AppError::InvalidInput(
-                    "credential_id does not name an existing SSH credential".to_owned(),
-                )
-            })?;
-        if !key.is_master && cred.owner_key_id != Some(key.id) {
-            return Err(AppError::Forbidden(
-                "You do not own this SSH credential".to_owned(),
-            ));
+    let updated_cred_name = match payload.credential_id {
+        Some(credential_id) => {
+            Some(load_owned_credential_name(&state.db, &key, credential_id).await?)
         }
+        None => None,
+    };
+
+    let (mut active, mut changes) = apply_ssh_target_update(model, payload)?;
+    if let Some(owner) = requested_owner {
+        changes.push(format!("owner_key_id={owner}"));
+        active.owner_key_id = Set(Some(owner));
     }
 
-    let (active, changes) = apply_ssh_target_update(model, payload)?;
-
-    let updated = match active.update(&state.db).await {
-        Ok(m) => m,
-        Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            return Err(AppError::Conflict(
-                "Another SSH target already uses that name".to_owned(),
-            ));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let updated = map_unique_conflict(active.update(&state.db).await, || {
+        "Another SSH target already uses that name".to_owned()
+    })?;
 
     create_audit_log(
         &state.db,
@@ -933,7 +909,11 @@ pub(crate) async fn update_ssh_target(
     )
     .await?;
 
-    Ok(Json(build_target_view(&state.db, &key, updated).await?))
+    let credential_name = match updated_cred_name {
+        Some(name) => name,
+        None => fetch_credential_name(&state.db, updated.credential_id).await?,
+    };
+    Ok(Json(make_target_view(&key, updated, credential_name, true)))
 }
 
 fn apply_ssh_target_update(
@@ -942,47 +922,25 @@ fn apply_ssh_target_update(
 ) -> Result<(ssh_target::ActiveModel, Vec<String>), AppError> {
     let mut changes: Vec<String> = Vec::new();
     let mut active: ssh_target::ActiveModel = model.into();
-    if let Some(name) = payload.name {
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(AppError::InvalidInput("name must not be empty".to_owned()));
-        }
-        changes.push(format!("name={trimmed}"));
-        active.name = Set(trimmed);
-    }
-    if let Some(host) = payload.host {
-        let trimmed = host.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(AppError::InvalidInput("host must not be empty".to_owned()));
-        }
-        changes.push(format!("host={trimmed}"));
-        active.host = Set(trimmed);
-    }
+    set_trimmed(&mut changes, "name", payload.name, &mut active.name)?;
+    set_trimmed(&mut changes, "host", payload.host, &mut active.host)?;
     if let Some(port) = payload.port {
         changes.push(format!("port={port}"));
         active.port = Set(port);
     }
-    if let Some(username) = payload.username {
-        let trimmed = username.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(AppError::InvalidInput(
-                "username must not be empty".to_owned(),
-            ));
-        }
-        changes.push(format!("username={trimmed}"));
-        active.username = Set(trimmed);
-    }
+    set_trimmed(
+        &mut changes,
+        "username",
+        payload.username,
+        &mut active.username,
+    )?;
     if let Some(credential_id) = payload.credential_id {
         changes.push(format!("credential_id={credential_id}"));
         active.credential_id = Set(credential_id);
     }
     if let Some(fingerprint) = payload.host_key_fingerprint {
         changes.push("host_key_fingerprint".to_owned());
-        active.host_key_fingerprint = Set(if fingerprint.is_empty() {
-            None
-        } else {
-            Some(fingerprint)
-        });
+        active.host_key_fingerprint = Set(non_empty(fingerprint));
     }
     active.updated_at = Set(crate::time_serde::now_utc());
 
@@ -996,33 +954,27 @@ pub(crate) async fn delete_ssh_target(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-    let model = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && model.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can delete this SSH target".to_owned(),
-        ));
-    }
+    let model = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can delete this SSH target",
+    )
+    .await?;
 
     // Arbitrage 4: hooks referencing this target are deactivated rather than deleted.
-    let affected = Hook::find()
+    let now = crate::time_serde::now_utc();
+    let affected = Hook::update_many()
+        .col_expr(hook::Column::IsActive, Expr::value(false))
+        .col_expr(
+            hook::Column::DisabledReason,
+            Expr::value(Some(format!("SSH target '{}' was deleted", model.name))),
+        )
+        .col_expr(hook::Column::SshTargetId, Expr::value(Option::<Uuid>::None))
+        .col_expr(hook::Column::UpdatedAt, Expr::value(now))
         .filter(hook::Column::SshTargetId.eq(id))
-        .all(&state.db)
+        .exec(&state.db)
         .await?;
-    let affected_count = affected.len();
-    for h in affected {
-        let mut active: hook::ActiveModel = h.into();
-        active.is_active = Set(false);
-        active.disabled_reason = Set(Some(format!("SSH target '{}' was deleted", model.name)));
-        active.ssh_target_id = Set(None);
-        active.updated_at = Set(crate::time_serde::now_utc());
-        active.update(&state.db).await?;
-    }
 
     SshTarget::delete_by_id(id).exec(&state.db).await?;
 
@@ -1035,7 +987,7 @@ pub(crate) async fn delete_ssh_target(
         Some(format!(
             "Deleted SSH target {} (deactivated {} referencing hook(s))",
             format_reference(&model.name, id),
-            affected_count
+            affected.rows_affected
         )),
     )
     .await?;
@@ -1060,15 +1012,13 @@ pub(crate) async fn test_ssh_target_connection(
     Extension(key): Extension<api_key::Model>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    let target = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && (!key.can_manage_ssh || target.owner_key_id != Some(key.id)) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can test this SSH target".to_owned(),
-        ));
-    }
+    let target = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can test this SSH target",
+    )
+    .await?;
     let credential = SshCredential::find_by_id(target.credential_id)
         .one(&state.db)
         .await?
@@ -1133,17 +1083,9 @@ pub(crate) async fn fetch_ssh_host_fingerprint(
     Extension(key): Extension<api_key::Model>,
     StrictJson(payload): StrictJson<FetchFingerprintPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !key.is_master && !key.can_manage_ssh {
-        return Err(AppError::Forbidden("Permission denied".to_owned()));
-    }
-    let host = payload.host.trim().to_owned();
-    if host.is_empty() {
-        return Err(AppError::InvalidInput("host is required".to_owned()));
-    }
-    let port = payload.port.unwrap_or(22);
-    validate_port(port)?;
-    // Infallible after `validate_port`: every value in `1..=65535` fits `u16`.
-    let port = u16::try_from(port).unwrap_or(22);
+    guard_ssh_manage_standing(&key)?;
+    let host = require_non_empty(&payload.host, "host is required")?;
+    let port = validate_port(payload.port.unwrap_or(22))?;
 
     match crate::ssh::fetch_host_key_fingerprint(&host, port, SSH_PROBE_TIMEOUT).await {
         Ok(fingerprint) => Ok(Json(FetchFingerprintResponse {
@@ -1193,15 +1135,13 @@ pub(crate) async fn list_ssh_target_permissions(
     Extension(key): Extension<api_key::Model>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    let target = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && target.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can view target permissions".to_owned(),
-        ));
-    }
+    let _target = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can view target permissions",
+    )
+    .await?;
 
     let rows = ApiKeySshTargetPermission::find()
         .filter(api_key_ssh_target_permission::Column::SshTargetId.eq(id))
@@ -1230,22 +1170,37 @@ pub(crate) async fn grant_ssh_target_permission(
     StrictPath(id): StrictPath<Uuid>,
     StrictJson(payload): StrictJson<GrantSshTargetPermissionPayload>,
 ) -> Result<impl IntoResponse, AppError> {
-    let target = SshTarget::find_by_id(id)
-        .one(&state.db)
+    let target = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can manage target permissions",
+    )
+    .await?;
+
+    let (target_key_name, target_is_master): (String, bool) =
+        ApiKey::find_by_id(payload.api_key_id)
+            .select_only()
+            .columns([api_key::Column::Name, api_key::Column::IsMaster])
+            .into_tuple()
+            .one(&state.db)
+            .await?
+            .ok_or_else(|| {
+                AppError::InvalidInput("api_key_id does not name an existing API key".to_owned())
+            })?;
+    if super::keys::key_visibility(&state.db, &key, payload.api_key_id)
         .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && target.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can manage target permissions".to_owned(),
+        .is_none()
+    {
+        return Err(AppError::InvalidInput(
+            "api_key_id does not name an existing API key".to_owned(),
         ));
     }
-
-    let target_key = ApiKey::find_by_id(payload.api_key_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            AppError::InvalidInput("api_key_id does not name an existing API key".to_owned())
-        })?;
+    if target_is_master {
+        return Err(AppError::InvalidInput(
+            "Cannot configure M:N permissions on a master key".to_owned(),
+        ));
+    }
 
     let now = crate::time_serde::now_utc();
     let existing = ApiKeySshTargetPermission::find_by_id((payload.api_key_id, id))
@@ -1275,7 +1230,7 @@ pub(crate) async fn grant_ssh_target_permission(
         Some(format!(
             "Set can_use_in_hook={} for key {} on target {}",
             payload.can_use_in_hook,
-            format_reference(&target_key.name, target_key.id),
+            format_reference(&target_key_name, payload.api_key_id),
             format_reference(&target.name, id)
         )),
     )
@@ -1283,7 +1238,7 @@ pub(crate) async fn grant_ssh_target_permission(
 
     Ok(Json(SshTargetPermissionView {
         api_key_id: perm_model.api_key_id,
-        api_key_name: target_key.name,
+        api_key_name: target_key_name,
         can_use_in_hook: perm_model.can_use_in_hook,
         created_at: perm_model.created_at,
     }))
@@ -1296,15 +1251,13 @@ pub(crate) async fn revoke_ssh_target_permission(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath((id, api_key_id)): StrictPath<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    let target = SshTarget::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if !key.is_master && target.owner_key_id != Some(key.id) {
-        return Err(AppError::Forbidden(
-            "Only master or the target owner can manage target permissions".to_owned(),
-        ));
-    }
+    let target = load_managed_ssh_target(
+        &state.db,
+        &key,
+        id,
+        "Only master or the target owner can manage target permissions",
+    )
+    .await?;
 
     ApiKeySshTargetPermission::delete_by_id((api_key_id, id))
         .exec(&state.db)

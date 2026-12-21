@@ -18,17 +18,14 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
-      - name: Audit dependencies
-        run: |
-          cargo generate-lockfile --quiet
-          cargo audit --deny warnings
-
-      - name: Run tests
-        run: cargo test --workspace --verbose
+      - name: Run full pre-push quality & test parity gate
+        run: ./scripts/pre_push.sh
 
   build:
     name: Build binary (${{ matrix.target }})

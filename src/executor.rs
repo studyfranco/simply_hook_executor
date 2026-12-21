@@ -71,10 +71,10 @@ impl ResolvedParameters {
     /// Serializes the resolved values as a JSON object for `executions.parameters_json`.
     #[must_use]
     pub fn to_json_string(&self) -> String {
-        let map: serde_json::Map<String, serde_json::Value> = self
+        let map: BTreeMap<&str, &str> = self
             .values
             .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -224,21 +224,19 @@ pub fn validate_run_as_user(run_as_user: &str) -> Result<(), ScriptError> {
         return invalid(&format!("must be at most {MAX_USERNAME_LEN} characters"));
     }
 
-    let mut chars = user.chars();
-    match chars.next() {
+    let bytes = user.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return invalid("must not be empty (omit the field to run as the daemon user)");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         // A leading '-' is exactly the option-injection case this rejects.
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return invalid("must start with an ASCII letter or underscore"),
+        return invalid("must start with an ASCII letter or underscore");
     }
 
-    let body: Vec<char> = chars.collect();
-    let (body, _trailing_dollar) = match body.split_last() {
-        Some((&'$', rest)) => (rest, true),
-        _ => (body.as_slice(), false),
-    };
+    let body = rest.strip_suffix(b"$").unwrap_or(rest);
     if !body
         .iter()
-        .all(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return invalid("may only contain ASCII letters, digits, '_' and '-'");
     }
@@ -255,10 +253,35 @@ pub fn validate_run_as_user(run_as_user: &str) -> Result<(), ScriptError> {
 /// the argument vector silently.
 const ARGS_TEMPLATE_FORBIDDEN: &[&str] = &["|", ";", "&", "\n", "$("];
 
-/// Whether `c` may appear in a `$var`/`${var}` reference's identifier, mirroring
-/// [`is_valid_param_key`]'s shape (`[A-Za-z_][A-Za-z0-9_]*`).
-fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+enum TemplateRef<'a> {
+    Var { name: &'a str, len: usize },
+    UnterminatedBrace,
+}
+
+/// Parses one `$identifier` / `${identifier}` reference at the start of `s` (where `s[0] == '$'`).
+fn parse_template_ref(s: &str) -> Option<TemplateRef<'_>> {
+    let bytes = s.as_bytes();
+    if bytes.get(1) == Some(&b'{') {
+        let Some(close) = bytes[2..].iter().position(|&b| b == b'}') else {
+            return Some(TemplateRef::UnterminatedBrace);
+        };
+        return Some(TemplateRef::Var {
+            name: &s[2..2 + close],
+            len: 3 + close,
+        });
+    }
+    let first = *bytes.get(1)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = 2;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some(TemplateRef::Var {
+        name: &s[1..end],
+        len: end,
+    })
 }
 
 /// Extracts every `$identifier` / `${identifier}` variable reference from `template`, in order of
@@ -272,34 +295,19 @@ fn is_ident_char(c: char) -> bool {
 /// resolved values it needs.
 #[must_use]
 pub fn extract_template_variable_names(template: &str) -> Vec<String> {
-    let chars: Vec<char> = template.chars().collect();
     let mut names = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '$' {
-            i += 1;
-            continue;
-        }
-        if chars.get(i + 1) == Some(&'{') {
-            let start = i + 2;
-            let mut j = start;
-            while j < chars.len() && chars[j] != '}' {
-                j += 1;
+    let mut rest = template;
+    while let Some(pos) = rest.find('$') {
+        let slice = &rest[pos..];
+        match parse_template_ref(slice) {
+            Some(TemplateRef::Var { name, len }) => {
+                if !name.is_empty() {
+                    names.push(name.to_owned());
+                }
+                rest = &slice[len..];
             }
-            if j > start && j < chars.len() {
-                names.push(chars[start..j].iter().collect());
-            }
-            i = j + 1;
-        } else if matches!(chars.get(i + 1), Some(c) if c.is_ascii_alphabetic() || *c == '_') {
-            let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && is_ident_char(chars[j]) {
-                j += 1;
-            }
-            names.push(chars[start..j].iter().collect());
-            i = j;
-        } else {
-            i += 1;
+            Some(TemplateRef::UnterminatedBrace) => break,
+            None => rest = &slice[1..],
         }
     }
     names
@@ -322,54 +330,40 @@ fn substitute_token(token: &str, lookup: &HashMap<&str, &str>) -> Result<String,
         ))
     };
 
-    let chars: Vec<char> = token.chars().collect();
     let mut out = String::with_capacity(token.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '$' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let (name, next_i) = if chars.get(i + 1) == Some(&'{') {
-            let start = i + 2;
-            let mut j = start;
-            while j < chars.len() && chars[j] != '}' {
-                j += 1;
-            }
-            if j >= chars.len() {
+    let mut rest = token;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let slice = &rest[pos..];
+        match parse_template_ref(slice) {
+            Some(TemplateRef::UnterminatedBrace) => {
                 return reject(format!(
                     "args_template has an unterminated '${{' in '{token}'"
                 ));
             }
-            (chars[start..j].iter().collect::<String>(), j + 1)
-        } else if matches!(chars.get(i + 1), Some(c) if c.is_ascii_alphabetic() || *c == '_') {
-            let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && is_ident_char(chars[j]) {
-                j += 1;
+            Some(TemplateRef::Var { name, len }) => {
+                let Some(value) = lookup.get(name) else {
+                    return reject(format!(
+                        "args_template references '${name}' in '{token}', which has no resolved \
+                         value (not supplied and no default)"
+                    ));
+                };
+                if let Some(bad) = ARGS_TEMPLATE_FORBIDDEN.iter().find(|f| value.contains(*f)) {
+                    return reject(format!(
+                        "parameter '{name}' resolved to a value containing the forbidden sequence \
+                         '{bad}'"
+                    ));
+                }
+                out.push_str(value);
+                rest = &slice[len..];
             }
-            (chars[start..j].iter().collect::<String>(), j)
-        } else {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        };
-
-        let Some(value) = lookup.get(name.as_str()) else {
-            return reject(format!(
-                "args_template references '${name}' in '{token}', which has no resolved value \
-                     (not supplied and no default)"
-            ));
-        };
-        if let Some(bad) = ARGS_TEMPLATE_FORBIDDEN.iter().find(|f| value.contains(*f)) {
-            return reject(format!(
-                "parameter '{name}' resolved to a value containing the forbidden sequence '{bad}'"
-            ));
+            None => {
+                out.push('$');
+                rest = &slice[1..];
+            }
         }
-        out.push_str(value);
-        i = next_i;
     }
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -1327,24 +1321,21 @@ pub(crate) async fn execute_hook(
                 tracing::error!(hook = %hook.name, "SSH hook has no ssh_target_id");
                 return Err(AppError::Internal);
             };
-            let target = crate::entities::prelude::SshTarget::find_by_id(target_id)
+            let (target, credential) = crate::entities::prelude::SshTarget::find_by_id(target_id)
+                .find_also_related(crate::entities::prelude::SshCredential)
                 .one(&state.db)
                 .await?
                 .ok_or_else(|| {
                     tracing::error!(hook = %hook.name, target_id = %target_id, "SSH hook's target no longer exists");
                     AppError::Internal
                 })?;
-            let credential = crate::entities::prelude::SshCredential::find_by_id(target.credential_id)
-                .one(&state.db)
-                .await?
-                .ok_or_else(|| {
-                    tracing::error!(hook = %hook.name, target = %target.name, "SSH target's credential no longer exists");
-                    AppError::Internal
-                })?;
-            // Decrypted into an owned, DB-free value *before* the SSH network call below — the two
-            // queries above have already returned their connections to the pool by this point
-            // (each `.one(&state.db).await` holds one only for its own duration), so no connection
-            // is held open across the handshake/execution window that follows.
+            let credential = credential.ok_or_else(|| {
+                tracing::error!(hook = %hook.name, target = %target.name, "SSH target's credential no longer exists");
+                AppError::Internal
+            })?;
+            // Decrypted into an owned, DB-free value *before* the SSH network call below — the
+            // single joined lookup has already returned its connection to the pool by this point,
+            // so no connection is held open across the handshake/execution window that follows.
             let connection_spec = crate::ssh::SshConnectionSpec::from_target_and_credential(
                 &state.cipher,
                 &target,

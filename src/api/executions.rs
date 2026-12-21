@@ -17,7 +17,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::entities::{api_key, execution, execution::ExecutionStatus, prelude::*};
+use crate::entities::{api_key, execution, execution::ExecutionStatus, hook, prelude::*};
 use crate::error::AppError;
 use crate::executor;
 use crate::extract::{StrictBytes, StrictPath, StrictQuery};
@@ -30,7 +30,8 @@ use super::guards::{
     execution_visible_hook_ids, guard_execute, guard_manage, guard_visibility, may_read_execution,
 };
 use super::support::{
-    create_audit_log, extract_parameter_map, format_reference, load_parameters, resolve_hook,
+    create_audit_log, extract_parameter_map, format_reference, load_id_name_map, load_parameters,
+    resolve_hook, select_col, select_cols,
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -83,7 +84,7 @@ impl ExecutionView {
         // that somehow holds unparseable text degrades to a JSON string rather than failing the
         // whole response.
         let parameters = serde_json::from_str(&model.parameters_json)
-            .unwrap_or(serde_json::Value::String(model.parameters_json.clone()));
+            .unwrap_or_else(|_| serde_json::Value::String(model.parameters_json.clone()));
 
         Self {
             id: model.id,
@@ -289,8 +290,13 @@ pub(crate) async fn test_hook(
             .map(|diagnosis| diagnosis.detail)
     };
 
-    let resolved_parameters = serde_json::from_str(&resolved.to_json_string())
-        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+    let resolved_parameters = serde_json::Value::Object(
+        resolved
+            .values
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect(),
+    );
 
     Ok(Json(TestHookResponse {
         hook_id: hook_model.id,
@@ -418,11 +424,7 @@ pub(crate) async fn resolve_api_key_filter(
     if let Ok(id) = Uuid::parse_str(raw) {
         return Ok(vec![id]);
     }
-    let matches = ApiKey::find()
-        .filter(api_key::Column::Name.contains(raw))
-        .all(db)
-        .await?;
-    Ok(matches.into_iter().map(|k| k.id).collect())
+    select_cols::<ApiKey, Uuid>(db, api_key::Column::Id, api_key::Column::Name.contains(raw)).await
 }
 
 /// Handles `GET /api/executions` — newest-first history, scoped to the caller's hooks.
@@ -487,35 +489,31 @@ pub(crate) async fn list_executions(
     let total_count = q.clone().count(&state.db).await?;
     let total_pages = total_count.div_ceil(per_page).max(1);
 
-    let rows = q
-        .find_also_related(Hook)
-        .limit(limit)
-        .offset(offset)
-        .all(&state.db)
-        .await?;
+    let rows = q.limit(limit).offset(offset).all(&state.db).await?;
 
-    // One batch lookup for every acting key named across this page, rather than one query per row —
-    // the same shape `guards::execution_visible_hook_ids` already uses for its own IN-list.
-    let key_ids: Vec<Uuid> = rows
-        .iter()
-        .filter_map(|(model, _)| model.api_key_id)
-        .collect();
-    let key_names: std::collections::HashMap<Uuid, String> = if key_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        ApiKey::find()
-            .filter(api_key::Column::Id.is_in(key_ids))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|k| (k.id, k.name))
-            .collect()
-    };
+    // Batch-load distinct hook and acting-key names across this page with column projections only.
+    let hook_names = load_id_name_map::<Hook>(
+        &state.db,
+        hook::Column::Id,
+        hook::Column::Name,
+        rows.iter().map(|m| m.hook_id),
+    )
+    .await?;
+    let key_names = load_id_name_map::<ApiKey>(
+        &state.db,
+        api_key::Column::Id,
+        api_key::Column::Name,
+        rows.iter().filter_map(|model| model.api_key_id),
+    )
+    .await?;
 
     let views = rows
         .into_iter()
-        .map(|(model, hook_model)| {
-            let hook_name = hook_model.map_or_else(|| "(deleted)".to_owned(), |h| h.name);
+        .map(|model| {
+            let hook_name = hook_names
+                .get(&model.hook_id)
+                .cloned()
+                .unwrap_or_else(|| "(deleted)".to_owned());
             let api_key_name = model.api_key_id.and_then(|id| key_names.get(&id).cloned());
             ExecutionView::new(model, hook_name, api_key_name)
         })
@@ -576,12 +574,22 @@ pub(crate) async fn get_execution(
         return Err(AppError::NotFound);
     }
 
-    let hook_name = Hook::find_by_id(model.hook_id)
-        .one(&state.db)
-        .await?
-        .map_or_else(|| "(deleted)".to_owned(), |h| h.name);
+    let hook_name = select_col::<Hook, String>(
+        &state.db,
+        hook::Column::Name,
+        hook::Column::Id.eq(model.hook_id),
+    )
+    .await?
+    .unwrap_or_else(|| "(deleted)".to_owned());
     let api_key_name = match model.api_key_id {
-        Some(id) => ApiKey::find_by_id(id).one(&state.db).await?.map(|k| k.name),
+        Some(id) => {
+            select_col::<ApiKey, String>(
+                &state.db,
+                api_key::Column::Name,
+                api_key::Column::Id.eq(id),
+            )
+            .await?
+        }
         None => None,
     };
 

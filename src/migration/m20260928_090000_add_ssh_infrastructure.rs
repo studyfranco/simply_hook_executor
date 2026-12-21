@@ -193,16 +193,16 @@ impl MigrationTrait for Migration {
                             .not_null()
                             .unique_key(),
                     )
-                    .col(ColumnDef::new(SshTargets::Host).string().not_null())
+                    .col(ColumnDef::new(SshTargets::Host).text().not_null())
                     .col(
                         ColumnDef::new(SshTargets::Port)
                             .integer()
                             .not_null()
                             .default(22),
                     )
-                    .col(ColumnDef::new(SshTargets::Username).string().not_null())
+                    .col(ColumnDef::new(SshTargets::Username).text().not_null())
                     .col(ColumnDef::new(SshTargets::CredentialId).uuid().not_null())
-                    .col(ColumnDef::new(SshTargets::HostKeyFingerprint).string())
+                    .col(ColumnDef::new(SshTargets::HostKeyFingerprint).text())
                     .col(ColumnDef::new(SshTargets::CreatedAt).date_time().not_null())
                     .col(ColumnDef::new(SshTargets::UpdatedAt).date_time().not_null())
                     .foreign_key(

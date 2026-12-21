@@ -12,8 +12,8 @@ use axum::{
 };
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, SqlErr, sea_query::OnConflict,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,8 +35,9 @@ use super::guards::{
     guard_visibility, hook_permission, normalize_run_as_user, visible_hook_ids,
 };
 use super::support::{
-    create_audit_log, describe_privilege, format_reference, load_parameters, resolve_hook,
-    resolve_hook_including_deleted, validate_hook_name, validate_ssh_dispatch, validate_timeout,
+    create_audit_log, describe_privilege, format_reference, load_parameters, map_unique_conflict,
+    non_empty, resolve_hook, resolve_hook_including_deleted, seal_secret, select_col, select_cols,
+    soft_delete_hooks_where, validate_hook_name, validate_ssh_dispatch, validate_timeout,
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -345,13 +346,12 @@ pub(crate) fn build_hook_detail_from_parts(
     }
 }
 
-/// Assembles the [`HookDetail`] view for one hook as seen by one key.
-pub(crate) async fn build_hook_detail(
+async fn build_hook_detail_with_params(
     db: &sea_orm::DatabaseConnection,
     key: &api_key::Model,
     model: hook::Model,
+    parameters: Vec<hook_parameter::Model>,
 ) -> Result<HookDetail, AppError> {
-    let parameters = load_parameters(db, model.id).await?;
     // §3 authority, reported alongside the operational verbs so a dashboard can grey out "delete"
     // rather than discovering the refusal only after the click.
     let (can_execute, can_manage) = if key.is_master {
@@ -369,6 +369,16 @@ pub(crate) async fn build_hook_detail(
         can_execute,
         can_manage,
     ))
+}
+
+/// Assembles the [`HookDetail`] view for one hook as seen by one key.
+pub(crate) async fn build_hook_detail(
+    db: &sea_orm::DatabaseConnection,
+    key: &api_key::Model,
+    model: hook::Model,
+) -> Result<HookDetail, AppError> {
+    let parameters = load_parameters(db, model.id).await?;
+    build_hook_detail_with_params(db, key, model, parameters).await
 }
 
 /// Validates and seals a hook's `HMAC_ONLY` secret for storage, and rejects an `HMAC_ONLY` mode
@@ -393,10 +403,7 @@ fn validate_and_seal_hmac_secret(
             }
             Ok(None)
         }
-        Some(raw) => cipher.seal(raw).map(Some).map_err(|e| {
-            tracing::error!("Failed to seal a hook's hmac_secret: {e}");
-            AppError::Internal
-        }),
+        Some(raw) => seal_secret(cipher, raw, "a hook's hmac_secret").map(Some),
         None => {
             if effective_mode == AuthMode::HmacOnly && existing_sealed.is_none() {
                 return Err(AppError::InvalidInput(
@@ -423,9 +430,9 @@ fn validate_and_seal_hmac_secret(
 /// Checked against the parameter *keys* only — `is_required`, `default_value`, and every other facet
 /// of the contract are untouched by this. A sample is a shape example, not a second copy of the
 /// contract to keep in sync in full.
-fn validate_sample_payload_matches_parameters(
+fn validate_sample_payload_matches_parameters<S: AsRef<str>>(
     sample_payload_json: Option<&str>,
-    param_keys: &[String],
+    param_keys: &[S],
 ) -> Result<(), AppError> {
     let Some(raw) = sample_payload_json.filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -442,7 +449,7 @@ fn validate_sample_payload_matches_parameters(
 
     let missing: Vec<&str> = param_keys
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|key| !object.contains_key(*key))
         .collect();
     if !missing.is_empty() {
@@ -465,9 +472,9 @@ fn validate_sample_payload_matches_parameters(
 /// definition silently depend on a value the caller was never told it needed to supply, and that
 /// would only surface as an opaque `args_template references ... which has no resolved value`
 /// failure at execution time instead of a clear `400` at definition time.
-fn validate_args_template_matches_parameters(
+fn validate_args_template_matches_parameters<S: AsRef<str>>(
     args_template: Option<&str>,
-    param_keys: &[String],
+    param_keys: &[S],
 ) -> Result<(), AppError> {
     let Some(template) = args_template.filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -475,7 +482,7 @@ fn validate_args_template_matches_parameters(
 
     let mut undeclared: Vec<String> = crate::executor::extract_template_variable_names(template)
         .into_iter()
-        .filter(|name| !param_keys.iter().any(|k| k == name))
+        .filter(|name| !param_keys.iter().any(|k| k.as_ref() == name))
         .collect();
     if !undeclared.is_empty() {
         undeclared.sort_unstable();
@@ -552,6 +559,9 @@ pub(crate) async fn create_hook(
     validate_hook_name(&name)?;
 
     let execution_type = payload.execution_type.unwrap_or_default();
+    if let (HookExecutionType::Ssh, Some(target_id)) = (execution_type, payload.ssh_target_id) {
+        guard_ssh_target_usage(&state.db, &key, target_id).await?;
+    }
     validate_ssh_dispatch(
         &state.db,
         execution_type,
@@ -560,9 +570,6 @@ pub(crate) async fn create_hook(
         &state.config.allowed_script_roots,
     )
     .await?;
-    if let (HookExecutionType::Ssh, Some(target_id)) = (execution_type, payload.ssh_target_id) {
-        guard_ssh_target_usage(&state.db, &key, target_id).await?;
-    }
     // Never stored for a `LOCAL` hook, even if the caller sent one — see `CreateHookPayload`'s own
     // doc comment on `ssh_target_id`.
     let ssh_target_id = match execution_type {
@@ -584,12 +591,12 @@ pub(crate) async fn create_hook(
         payload.hmac_secret.as_deref(),
         None,
     )?;
-    let signature_header = payload.signature_header.filter(|s| !s.is_empty());
-    let signature_prefix = payload.signature_prefix.filter(|s| !s.is_empty());
-    let canonical_template = payload.canonical_template.filter(|s| !s.is_empty());
-    let sample_payload_json = payload.sample_payload_json.filter(|s| !s.is_empty());
-    let args_template = payload.args_template.filter(|s| !s.is_empty());
-    let declared_keys: Vec<String> = declared.iter().map(|p| p.param_key.clone()).collect();
+    let signature_header = payload.signature_header.and_then(non_empty);
+    let signature_prefix = payload.signature_prefix.and_then(non_empty);
+    let canonical_template = payload.canonical_template.and_then(non_empty);
+    let sample_payload_json = payload.sample_payload_json.and_then(non_empty);
+    let args_template = payload.args_template.and_then(non_empty);
+    let declared_keys: Vec<&str> = declared.iter().map(|p| p.param_key.as_str()).collect();
     validate_sample_payload_matches_parameters(sample_payload_json.as_deref(), &declared_keys)?;
     // `args_template` is deliberately **not** checked against `declared_keys` here, unlike
     // `update_hook`'s equivalent call. A hook's parameter contract is routinely built up in a
@@ -609,7 +616,7 @@ pub(crate) async fn create_hook(
     let model = hook::ActiveModel {
         id: Set(id),
         name: Set(name.clone()),
-        description: Set(payload.description.clone()),
+        description: Set(payload.description),
         script_path: Set(payload.script_path.clone()),
         default_timeout_seconds: Set(timeout),
         run_as_user: Set(run_as_user.clone()),
@@ -638,7 +645,8 @@ pub(crate) async fn create_hook(
         }),
     };
 
-    insert_hook_with_parameters(&state.db, id, model, &name, declared).await?;
+    let (created, parameters) =
+        insert_hook_with_parameters(&state.db, id, model, &name, declared).await?;
     grant_full_hook_permission(&state.db, key.id, id).await?;
 
     create_audit_log(
@@ -656,11 +664,9 @@ pub(crate) async fn create_hook(
     )
     .await?;
 
-    let created = Hook::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::Internal)?;
-    Ok(Json(build_hook_detail(&state.db, &key, created).await?))
+    Ok(Json(build_hook_detail_from_parts(
+        &key, created, parameters, true, true,
+    )))
 }
 
 fn validate_parameter_keys(declared: &[ParameterInput]) -> Result<(), AppError> {
@@ -682,52 +688,65 @@ async fn insert_hook_with_parameters(
     model: hook::ActiveModel,
     name: &str,
     declared: Vec<ParameterInput>,
-) -> Result<(), AppError> {
-    if let Err(err) = Hook::insert(model).exec(db).await {
-        if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
+) -> Result<(hook::Model, Vec<hook_parameter::Model>), AppError> {
+    let created = match model.insert(db).await {
+        Ok(created) => created,
+        Err(err)
+            if matches!(
+                err.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
             // `hooks.name` stays unique across live *and* trashed rows: a partial unique index is
             // the one way to scope it, and the syntax differs per backend, which `AGENT.MD` forbids.
             // The name is therefore still held by whatever is in the trash — say so explicitly,
             // because "already exists" for a hook the caller just deleted and cannot see is a
             // genuinely baffling error to receive.
-            let trashed = Hook::find()
-                .filter(hook::Column::Name.eq(name.to_owned()))
-                .filter(hook::Column::IsDeleted.eq(true))
-                .one(db)
-                .await?;
-            return Err(AppError::Conflict(match trashed {
-                Some(_) => format!(
+            let trashed = select_col::<Hook, Uuid>(
+                db,
+                hook::Column::Id,
+                Condition::all()
+                    .add(hook::Column::Name.eq(name))
+                    .add(hook::Column::IsDeleted.eq(true)),
+            )
+            .await?
+            .is_some();
+            return Err(AppError::Conflict(if trashed {
+                format!(
                     "A deleted hook named '{name}' still holds that name. Restore it, or purge it \
                      with DELETE /api/hooks/{name}?hard=true, before reusing the name."
-                ),
-                None => format!("A hook named '{name}' already exists"),
+                )
+            } else {
+                format!("A hook named '{name}' already exists")
             }));
         }
-        return Err(err.into());
-    }
+        Err(err) => return Err(err.into()),
+    };
 
+    let has_params = !declared.is_empty();
     for param in declared {
+        let param_key = param.param_key;
         let param_model = hook_parameter::ActiveModel {
             id: Set(Uuid::new_v4()),
             hook_id: Set(id),
-            param_key: Set(param.param_key.clone()),
-            description: Set(param.description.clone()),
-            default_value: Set(param.default_value.clone()),
+            param_key: Set(param_key.clone()),
+            description: Set(param.description),
+            default_value: Set(param.default_value),
             is_required: Set(param.is_required.unwrap_or(true)),
             created_at: Set(crate::time_serde::now_utc()),
         };
-        if let Err(err) = HookParameter::insert(param_model).exec(db).await {
-            if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
-                return Err(AppError::Conflict(format!(
-                    "Duplicate parameter '{}' for this hook",
-                    param.param_key
-                )));
-            }
-            return Err(err.into());
-        }
+        map_unique_conflict(HookParameter::insert(param_model).exec(db).await, || {
+            format!("Duplicate parameter '{param_key}' for this hook")
+        })?;
     }
 
-    Ok(())
+    let parameters = if has_params {
+        load_parameters(db, id).await?
+    } else {
+        Vec::new()
+    };
+
+    Ok((created, parameters))
 }
 
 /// Query parameters for the hook listing.
@@ -771,7 +790,7 @@ pub(crate) async fn list_hooks(
 
     // Batch load all parameters across all hooks in a single query (eliminating N+1)
     let all_parameters = HookParameter::find()
-        .filter(hook_parameter::Column::HookId.is_in(hook_ids.clone()))
+        .filter(hook_parameter::Column::HookId.is_in(hook_ids.iter().copied()))
         .order_by_asc(hook_parameter::Column::CreatedAt)
         .order_by_asc(hook_parameter::Column::ParamKey)
         .all(&state.db)
@@ -787,12 +806,19 @@ pub(crate) async fn list_hooks(
         std::collections::HashMap::new()
     } else {
         ApiKeyHookPermission::find()
+            .select_only()
+            .columns([
+                api_key_hook_permission::Column::HookId,
+                api_key_hook_permission::Column::CanExecute,
+                api_key_hook_permission::Column::CanManage,
+            ])
             .filter(api_key_hook_permission::Column::ApiKeyId.eq(key.id))
             .filter(api_key_hook_permission::Column::HookId.is_in(hook_ids))
+            .into_tuple::<(Uuid, bool, bool)>()
             .all(&state.db)
             .await?
             .into_iter()
-            .map(|p| (p.hook_id, (p.can_execute, p.can_manage)))
+            .map(|(hook_id, can_execute, can_manage)| (hook_id, (can_execute, can_manage)))
             .collect()
     };
 
@@ -851,7 +877,7 @@ pub(crate) async fn update_hook(
 ) -> Result<impl IntoResponse, AppError> {
     let model = resolve_hook(&state.db, &identifier).await?;
     let authorization = authorize_hook_update(&state, &key, &model, &payload).await?;
-    let fields = validate_hook_update(
+    let mut fields = validate_hook_update(
         &state,
         &key,
         &model,
@@ -859,17 +885,12 @@ pub(crate) async fn update_hook(
         authorization.touches_dispatch,
     )
     .await?;
+    let parameters = std::mem::take(&mut fields.parameters);
     let hook_id = model.id;
     let (active, changes) = apply_hook_update(model, payload, authorization, fields)?;
-    let updated = match active.update(&state.db).await {
-        Ok(updated) => updated,
-        Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            return Err(AppError::Conflict(
-                "Another hook already uses that name".to_owned(),
-            ));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let updated = map_unique_conflict(active.update(&state.db).await, || {
+        "Another hook already uses that name".to_owned()
+    })?;
 
     create_audit_log(
         &state.db,
@@ -885,7 +906,9 @@ pub(crate) async fn update_hook(
     )
     .await?;
 
-    Ok(Json(build_hook_detail(&state.db, &key, updated).await?))
+    Ok(Json(
+        build_hook_detail_with_params(&state.db, &key, updated, parameters).await?,
+    ))
 }
 
 struct HookUpdateAuthorization {
@@ -937,29 +960,13 @@ async fn authorize_hook_update(
     }
 
     // §3: only master reassigns ownership.
-    let requested_owner = match payload.owner_key_id {
-        Some(owner) => {
-            if !key.is_master {
-                tracing::warn!(
-                    key = %key.prefix,
-                    hook = %model.name,
-                    "§3: non-master attempted to reassign hook ownership"
-                );
-                return Err(AppError::Forbidden(
-                    "Only master API keys can reassign a hook's owner".to_owned(),
-                ));
-            }
-            // A dangling owner would put the hook permanently beyond §3's non-master path and make
-            // §6's inventory report an id that resolves to nothing.
-            if ApiKey::find_by_id(owner).one(&state.db).await?.is_none() {
-                return Err(AppError::InvalidInput(
-                    "owner_key_id does not name an existing API key".to_owned(),
-                ));
-            }
-            Some(owner)
-        }
-        None => None,
-    };
+    let requested_owner = super::guards::resolve_requested_owner_key_id(
+        &state.db,
+        key,
+        payload.owner_key_id,
+        "a hook's",
+    )
+    .await?;
 
     Ok(HookUpdateAuthorization {
         touches_dispatch: touches_dispatch_configuration,
@@ -972,8 +979,7 @@ struct ValidatedHookUpdate {
     effective_execution_type: HookExecutionType,
     effective_ssh_target_id: Option<Uuid>,
     sealed_hmac_secret: Option<String>,
-    effective_sample_payload_json: Option<String>,
-    effective_args_template: Option<String>,
+    parameters: Vec<hook_parameter::Model>,
 }
 
 async fn validate_hook_update(
@@ -998,6 +1004,11 @@ async fn validate_hook_update(
     };
     let effective_script_path = payload.script_path.as_deref().unwrap_or(&model.script_path);
     if touches_dispatch {
+        if let (HookExecutionType::Ssh, Some(target_id)) =
+            (effective_execution_type, effective_ssh_target_id)
+        {
+            guard_ssh_target_usage(&state.db, key, target_id).await?;
+        }
         validate_ssh_dispatch(
             &state.db,
             effective_execution_type,
@@ -1006,12 +1017,6 @@ async fn validate_hook_update(
             &state.config.allowed_script_roots,
         )
         .await?;
-        if let (HookExecutionType::Ssh, Some(target_id)) =
-            (effective_execution_type, effective_ssh_target_id)
-            && (payload.ssh_target_id.is_some() || payload.execution_type.is_some())
-        {
-            guard_ssh_target_usage(&state.db, key, target_id).await?;
-        }
     }
 
     let effective_auth_mode = payload.auth_mode.unwrap_or(model.auth_mode);
@@ -1022,41 +1027,27 @@ async fn validate_hook_update(
         model.hmac_secret.as_deref(),
     )?;
 
-    // The *effective* sample, mirroring `effective_auth_mode` above — the payload's, if it named
-    // the field (`""` clears it), otherwise whatever the row already has — checked against the
-    // hook's current parameter contract, which `UpdateHookPayload` never carries directly (see
-    // `validate_sample_payload_matches_parameters`'s doc comment on why this is not re-checked from
-    // the separate parameter-CRUD endpoints).
-    let effective_sample_payload_json = match &payload.sample_payload_json {
-        Some(raw) if raw.is_empty() => None,
-        Some(raw) => Some(raw.clone()),
-        None => model.sample_payload_json.clone(),
+    // The *effective* sample & args_template, borrowed for validation before moving payload fields.
+    let effective_sample = match payload.sample_payload_json.as_deref() {
+        Some("") => None,
+        Some(raw) => Some(raw),
+        None => model.sample_payload_json.as_deref(),
     };
-    // Same effective-value pattern as `effective_sample_payload_json` immediately above, for the
-    // same reason: `UpdateHookPayload` never carries the hook's current declared parameters, so
-    // this checks the *would-be* stored value against `load_parameters`'s live result.
-    let effective_args_template = match &payload.args_template {
-        Some(raw) if raw.is_empty() => None,
-        Some(raw) => Some(raw.clone()),
-        None => model.args_template.clone(),
+    let effective_args = match payload.args_template.as_deref() {
+        Some("") => None,
+        Some(raw) => Some(raw),
+        None => model.args_template.as_deref(),
     };
-    let declared_keys: Vec<String> = load_parameters(&state.db, model.id)
-        .await?
-        .into_iter()
-        .map(|p| p.param_key)
-        .collect();
-    validate_sample_payload_matches_parameters(
-        effective_sample_payload_json.as_deref(),
-        &declared_keys,
-    )?;
-    validate_args_template_matches_parameters(effective_args_template.as_deref(), &declared_keys)?;
+    let parameters = load_parameters(&state.db, model.id).await?;
+    let declared_keys: Vec<&str> = parameters.iter().map(|p| p.param_key.as_str()).collect();
+    validate_sample_payload_matches_parameters(effective_sample, &declared_keys)?;
+    validate_args_template_matches_parameters(effective_args, &declared_keys)?;
 
     Ok(ValidatedHookUpdate {
         effective_execution_type,
         effective_ssh_target_id,
         sealed_hmac_secret,
-        effective_sample_payload_json,
-        effective_args_template,
+        parameters,
     })
 }
 
@@ -1075,8 +1066,7 @@ fn apply_hook_update(
         effective_execution_type,
         effective_ssh_target_id,
         sealed_hmac_secret,
-        effective_sample_payload_json,
-        effective_args_template,
+        ..
     } = fields;
     let was_active = model.is_active;
     let mut changes: Vec<String> = Vec::new();
@@ -1123,35 +1113,23 @@ fn apply_hook_update(
     active.hmac_secret = Set(sealed_hmac_secret);
     if let Some(header) = payload.signature_header {
         changes.push(format!("signature_header={header}"));
-        active.signature_header = Set(if header.is_empty() {
-            None
-        } else {
-            Some(header)
-        });
+        active.signature_header = Set(non_empty(header));
     }
     if let Some(prefix) = payload.signature_prefix {
         changes.push(format!("signature_prefix={prefix}"));
-        active.signature_prefix = Set(if prefix.is_empty() {
-            None
-        } else {
-            Some(prefix)
-        });
+        active.signature_prefix = Set(non_empty(prefix));
     }
     if let Some(template) = payload.canonical_template {
         changes.push("canonical_template".to_owned());
-        active.canonical_template = Set(if template.is_empty() {
-            None
-        } else {
-            Some(template)
-        });
+        active.canonical_template = Set(non_empty(template));
     }
-    if payload.sample_payload_json.is_some() {
+    if let Some(sample) = payload.sample_payload_json {
         changes.push("sample_payload_json".to_owned());
-        active.sample_payload_json = Set(effective_sample_payload_json);
+        active.sample_payload_json = Set(non_empty(sample));
     }
-    if payload.args_template.is_some() {
+    if let Some(args) = payload.args_template {
         changes.push("args_template".to_owned());
-        active.args_template = Set(effective_args_template);
+        active.args_template = Set(non_empty(args));
     }
     if payload.execution_type.is_some() || payload.ssh_target_id.is_some() {
         changes.push(format!(
@@ -1282,30 +1260,16 @@ pub(crate) async fn delete_hook(
     // deletion and two operators each told they performed it. Filtering on `is_deleted = false`
     // makes the database pick the winner, and the loser takes the same `404` it would have taken a
     // moment later.
-    let now = crate::time_serde::now_utc();
-    let soft_deleted = Hook::update_many()
-        .col_expr(
-            hook::Column::IsDeleted,
-            sea_orm::sea_query::Expr::value(true),
-        )
-        .col_expr(
-            hook::Column::DeletedAt,
-            sea_orm::sea_query::Expr::value(Some(now)),
-        )
-        // Stored as text so the attribution outlives the acting key.
-        .col_expr(
-            hook::Column::DeletedBy,
-            sea_orm::sea_query::Expr::value(Some(key.id.to_string())),
-        )
-        .col_expr(
-            hook::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(now),
-        )
-        .filter(hook::Column::Id.eq(model.id))
-        .filter(hook::Column::IsDeleted.eq(false))
-        .exec(&state.db)
-        .await?;
-    if soft_deleted.rows_affected == 0 {
+    let soft_deleted = soft_delete_hooks_where(
+        &state.db,
+        key.id,
+        crate::time_serde::now_utc(),
+        Condition::all()
+            .add(hook::Column::Id.eq(model.id))
+            .add(hook::Column::IsDeleted.eq(false)),
+    )
+    .await?;
+    if soft_deleted == 0 {
         return Err(AppError::NotFound);
     }
 
@@ -1353,14 +1317,13 @@ pub(crate) async fn restore_hook(
 
     let reference = format_reference(&model.name, model.id);
     let name = model.name.clone();
-    let hook_id = model.id;
 
     let mut active: hook::ActiveModel = model.into();
     active.is_deleted = Set(false);
     active.deleted_at = Set(None);
     active.deleted_by = Set(None);
     active.updated_at = Set(crate::time_serde::now_utc());
-    active.update(&state.db).await?;
+    let restored = active.update(&state.db).await?;
 
     create_audit_log(
         &state.db,
@@ -1372,10 +1335,6 @@ pub(crate) async fn restore_hook(
     )
     .await?;
 
-    let restored = Hook::find_by_id(hook_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::Internal)?;
     Ok(Json(build_hook_detail(&state.db, &key, restored).await?))
 }
 
@@ -1474,26 +1433,19 @@ pub(crate) async fn create_hook_parameter(
         )));
     }
 
-    let param_id = Uuid::new_v4();
+    let param_key = payload.param_key;
     let param = hook_parameter::ActiveModel {
-        id: Set(param_id),
+        id: Set(Uuid::new_v4()),
         hook_id: Set(model.id),
-        param_key: Set(payload.param_key.clone()),
-        description: Set(payload.description.clone()),
-        default_value: Set(payload.default_value.clone()),
+        param_key: Set(param_key.clone()),
+        description: Set(payload.description),
+        default_value: Set(payload.default_value),
         is_required: Set(payload.is_required.unwrap_or(true)),
         created_at: Set(crate::time_serde::now_utc()),
     };
-
-    if let Err(err) = HookParameter::insert(param).exec(&state.db).await {
-        if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
-            return Err(AppError::Conflict(format!(
-                "Parameter '{}' is already declared on this hook",
-                payload.param_key
-            )));
-        }
-        return Err(err.into());
-    }
+    let created = map_unique_conflict(param.insert(&state.db).await, || {
+        format!("Parameter '{param_key}' is already declared on this hook")
+    })?;
 
     create_audit_log(
         &state.db,
@@ -1502,17 +1454,12 @@ pub(crate) async fn create_hook_parameter(
         "HOOK_PARAM_CREATE",
         Some(model.name.clone()),
         Some(format!(
-            "Declared parameter '{}' on hook {}",
-            payload.param_key,
+            "Declared parameter '{param_key}' on hook {}",
             format_reference(&model.name, model.id)
         )),
     )
     .await?;
 
-    let created = HookParameter::find_by_id(param_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::Internal)?;
     Ok(Json(created))
 }
 
@@ -1543,11 +1490,12 @@ pub(crate) async fn update_hook_parameter(
     // the *current* full parameter set against the hook's stored `args_template`/
     // `sample_payload_json` rather than only ever being validated from `create_hook`/`update_hook`,
     // so this stays correct with no further change if a future revision ever makes the key editable.
-    let declared_keys: Vec<String> = load_parameters(&state.db, model.id)
-        .await?
-        .into_iter()
-        .map(|p| p.param_key)
-        .collect();
+    let declared_keys = select_cols::<HookParameter, String>(
+        &state.db,
+        hook_parameter::Column::ParamKey,
+        hook_parameter::Column::HookId.eq(model.id),
+    )
+    .await?;
     validate_sample_payload_matches_parameters(
         model.sample_payload_json.as_deref(),
         &declared_keys,
@@ -1610,12 +1558,15 @@ pub(crate) async fn delete_hook_parameter(
     // the row is gone. `sample_payload_json` needs no equivalent check: removing a declared key can
     // only shrink the set that check requires the sample to *contain*, so it can never newly fail
     // as a result of a deletion.
-    let remaining_keys: Vec<String> = load_parameters(&state.db, model.id)
-        .await?
-        .into_iter()
-        .map(|p| p.param_key)
-        .filter(|k| k != &param_key)
-        .collect();
+    let remaining_keys: Vec<String> = select_cols::<HookParameter, String>(
+        &state.db,
+        hook_parameter::Column::ParamKey,
+        hook_parameter::Column::HookId.eq(model.id),
+    )
+    .await?
+    .into_iter()
+    .filter(|k| k != &param_key)
+    .collect();
     validate_args_template_matches_parameters(model.args_template.as_deref(), &remaining_keys)?;
 
     HookParameter::delete_by_id(param_id)

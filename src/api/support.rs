@@ -17,14 +17,18 @@
 
 use ipnet::IpNet;
 use rand::RngExt;
-use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr, TryGetableMany,
+    sea_query::{Expr, IntoCondition},
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::crypto::SecretCipher;
 use crate::entities::{
     api_key, api_key::HmacMode, audit_log, hook, hook::HookExecutionType, hook_parameter,
-    prelude::*,
+    prelude::*, ssh_target,
 };
 use crate::error::AppError;
 
@@ -59,6 +63,147 @@ pub fn generate_key_id() -> String {
     format!("shk_{}", hex::encode(bytes))
 }
 
+/// Fetches a single column value matching `filter`.
+pub(crate) async fn select_col<E, T>(
+    db: &sea_orm::DatabaseConnection,
+    col: E::Column,
+    filter: impl IntoCondition,
+) -> Result<Option<T>, AppError>
+where
+    E: EntityTrait,
+    T: TryGetableMany,
+{
+    Ok(E::find()
+        .select_only()
+        .column(col)
+        .filter(filter)
+        .into_tuple::<T>()
+        .one(db)
+        .await?)
+}
+
+/// Fetches all values of one column matching `filter`.
+pub(crate) async fn select_cols<E, T>(
+    db: &sea_orm::DatabaseConnection,
+    col: E::Column,
+    filter: impl IntoCondition,
+) -> Result<Vec<T>, AppError>
+where
+    E: EntityTrait,
+    T: TryGetableMany,
+{
+    Ok(E::find()
+        .select_only()
+        .column(col)
+        .filter(filter)
+        .into_tuple::<T>()
+        .all(db)
+        .await?)
+}
+
+/// Batch-loads a `(Uuid, String)` lookup map for any entity matching the supplied `ids`.
+pub(crate) async fn load_id_name_map<E>(
+    db: &sea_orm::DatabaseConnection,
+    id_col: E::Column,
+    name_col: E::Column,
+    ids: impl IntoIterator<Item = Uuid>,
+) -> Result<std::collections::HashMap<Uuid, String>, AppError>
+where
+    E: EntityTrait,
+    E::Column: ColumnTrait,
+{
+    let ids: std::collections::HashSet<Uuid> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    Ok(E::find()
+        .select_only()
+        .columns([id_col, name_col])
+        .filter(id_col.is_in(ids))
+        .into_tuple::<(Uuid, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// Soft-deletes every hook matching `filter`, attributing the deletion to `caller_id`.
+pub(crate) async fn soft_delete_hooks_where<C>(
+    db: &C,
+    caller_id: Uuid,
+    now: time::PrimitiveDateTime,
+    filter: impl IntoCondition,
+) -> Result<u64, AppError>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    Ok(Hook::update_many()
+        .col_expr(hook::Column::IsDeleted, Expr::value(true))
+        .col_expr(hook::Column::DeletedAt, Expr::value(Some(now)))
+        // Stored as text so the attribution outlives the acting key.
+        .col_expr(
+            hook::Column::DeletedBy,
+            Expr::value(Some(caller_id.to_string())),
+        )
+        .col_expr(hook::Column::UpdatedAt, Expr::value(now))
+        .filter(filter)
+        .exec(db)
+        .await?
+        .rows_affected)
+}
+
+/// Seals `plaintext` for at-rest storage, mapping any cipher failure to [`AppError::Internal`].
+pub(crate) fn seal_secret(
+    cipher: &SecretCipher,
+    plaintext: &str,
+    context: &str,
+) -> Result<String, AppError> {
+    cipher.seal(plaintext).map_err(|e| {
+        tracing::error!("Failed to seal {context}: {e}");
+        AppError::Internal
+    })
+}
+
+/// Maps a database write error's unique-constraint violation to [`AppError::Conflict`].
+pub(crate) fn map_unique_conflict<T>(
+    result: Result<T, sea_orm::DbErr>,
+    conflict_message: impl FnOnce() -> String,
+) -> Result<T, AppError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            Err(AppError::Conflict(conflict_message()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Trims `raw` and returns it as an owned `String`, or [`AppError::InvalidInput`] if empty.
+pub(crate) fn require_non_empty(raw: &str, message: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(message.to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Collapses an empty string to `None`.
+pub(crate) fn non_empty(raw: String) -> Option<String> {
+    if raw.is_empty() { None } else { Some(raw) }
+}
+
+/// Resolves an optional patch string (`Some("")` clears to `None`, `Some(s)` overrides, `None` keeps `existing`).
+pub(crate) fn effective_optional_str<'a>(
+    payload: Option<&'a str>,
+    existing: Option<&'a str>,
+) -> Option<&'a str> {
+    match payload {
+        Some(s) if !s.is_empty() => Some(s),
+        Some(_) => None,
+        None => existing,
+    }
+}
+
 /// Mints and seals a fresh `(key_id, signing_secret)` pair, returning the plaintext secret.
 ///
 /// The plaintext is handed back exactly once so the caller can put it in the HTTP response; only
@@ -74,10 +219,7 @@ pub(crate) fn mint_signing_pair(
 ) -> Result<(String, String, String), AppError> {
     let key_id = generate_key_id();
     let signing_secret = crate::crypto::generate_signing_secret();
-    let sealed = cipher.seal(&signing_secret).map_err(|e| {
-        tracing::error!("Failed to seal a signing secret: {e}");
-        AppError::Internal
-    })?;
+    let sealed = seal_secret(cipher, &signing_secret, "a signing secret")?;
     Ok((key_id, signing_secret, sealed))
 }
 
@@ -340,7 +482,14 @@ pub(crate) async fn validate_ssh_dispatch(
                     "ssh_target_id is required when execution_type is SSH".to_owned(),
                 )
             })?;
-            if SshTarget::find_by_id(target_id).one(db).await?.is_none() {
+            if select_col::<SshTarget, Uuid>(
+                db,
+                ssh_target::Column::Id,
+                ssh_target::Column::Id.eq(target_id),
+            )
+            .await?
+            .is_none()
+            {
                 return Err(AppError::InvalidInput(
                     "ssh_target_id does not name an existing SSH target".to_owned(),
                 ));

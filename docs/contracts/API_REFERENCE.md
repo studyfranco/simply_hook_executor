@@ -136,6 +136,7 @@ The identity and scope payload the SPA renders its tabs from.
   | `is_master` | `bool` | Master status. |
   | `can_manage_keys` | `bool` | Global key-management scope. |
   | `can_manage_hooks` | `bool` | Global hook-creation scope. |
+  | `can_manage_ssh` | `bool` | Global SSH credential & target management scope. |
   | `hook_permissions` | `Vec<HookPermissionView>` | Per-hook grants (see shape below). |
   | `keyless_hooks_allowed` | `bool` | Whether this deployment can actually reach a `NONE`-mode hook keylessly (`!require_signed_requests`). |
 
@@ -152,9 +153,11 @@ Declares a new hook, optionally with its parameter contract, in one request.
 - **Auth:** `auth_middleware`.
 - **RBAC Guard:** `is_master || can_manage_hooks`. `run_as_user` (any non-empty value) is
   **master-only** — checked before any other field validation, so a non-master's escalation attempt
-  surfaces as `403` regardless of whether the rest of the payload is well-formed. Creating auto-grants
-  the creator full rights (`can_execute`, `can_manage`, `can_view_execution`) on the new hook and sets
-  `owner_key_id` to the creator.
+  surfaces as `403` regardless of whether the rest of the payload is well-formed. When
+  `execution_type = "SSH"` with `ssh_target_id`, `guard_ssh_target_usage` enforces that the caller is
+  Master, the target's `owner_key_id`, or holds `can_use_in_hook = true` on that target (`403`
+  otherwise). Creating auto-grants the creator full rights (`can_execute`, `can_manage`,
+  `can_view_execution`) on the new hook and sets `owner_key_id` to the creator.
 - **Query Parameters:** none.
 - **Request Body** — `CreateHookPayload`:
 
@@ -173,12 +176,15 @@ Declares a new hook, optionally with its parameter contract, in one request.
   | `canonical_template` | `Option<String>` | no | service default | Per-hook `CANONICAL_V1` template override. |
   | `sample_payload_json` | `Option<String>` | no | `null` | Example JSON body. If set alongside declared parameters, every parameter key must appear as a top-level field. |
   | `args_template` | `Option<String>` | no | `null` | Argument-vector template (e.g. `add bad_ip ${target_ip}`). **Not** validated against `parameters` at creation time (deferred to the parameter-CRUD endpoints and to execution time) — see the endpoint's inline rationale. |
+  | `execution_type` | `Option<HookExecutionType>` | no | `"LOCAL"` | Execution target mode (`"LOCAL" \| "SSH"`). |
+  | `ssh_target_id` | `Option<Uuid>` | required iff `execution_type = "SSH"` | `null` | Target SSH host ID. Ignored (`null` stored) when `execution_type = "LOCAL"`. |
+  | `is_active` | `Option<bool>` | no | `true` | Whether the hook is active upon creation. |
 
   `ParameterInput`: `{ param_key: String (must match [A-Za-z_][A-Za-z0-9_]*), description: Option<String>, default_value: Option<String>, is_required: Option<bool> (default true) }`.
 
 - **Response `200 OK`** — `HookDetail` (see [`HookDetail` shape](#hookdetail-shape) below).
-- **Errors:** `400` invalid name/script_path/timeout/param_key/`sample_payload_json`/`args_template`
-  shape; `403` non-master requesting `run_as_user` or lacking `can_manage_hooks`; `409` a hook (live
+- **Errors:** `400` invalid name/script_path/timeout/param_key/`sample_payload_json`/`args_template`/SSH dispatch
+  shape; `403` non-master requesting `run_as_user`, lacking `can_manage_hooks`, or unauthorized on `ssh_target_id`; `409` a hook (live
   or trashed) already holds that name.
 
 ### `GET /api/hooks`
@@ -216,20 +222,29 @@ field is left untouched (`PATCH` is accepted as a literal synonym for `PUT` here
 is already optional under either verb).
 
 - **Auth:** `auth_middleware`.
-- **RBAC Guard**, applied in order:
-  1. `guard_manage` — master, the hook's owner, **or** R2 in full (`can_manage_keys` **and** a
-     `can_manage = true` row on this hook).
-  2. `guard_dispatch_configuration` — only when `script_path`, `run_as_user`, or `args_template` is
-     named: R2 in full, **with no ownership exception** (`RBAC_MODEL.md`'s Dispatch Configuration
-     clause). An owner whose `can_manage_hooks`/manage row has lapsed cannot repoint what the hook
-     executes even though it may still edit its description.
-  3. `guard_master_for_privileged_hook` — a hook already carrying a non-empty `run_as_user` is
-     master-only to touch *at all*.
-  4. `run_as_user` (a non-empty new value) — **master-only**, checked immediately after the guards
-     above and before any other field validation.
-  5. `guard_lifecycle_authority` — only when `name` is present (a rename): master or the hook's owner
-     only; managing a hook confers no lifecycle authority.
-  6. `owner_key_id` — **master-only**; the only way ownership ever moves.
+- **RBAC Guard & Evaluation Order:**
+  1. **Hook Resolution & Visibility (`404`):** `resolve_hook` (`404` if nonexistent or soft-deleted).
+  2. **Hook RBAC (`authorize_hook_update`):**
+     - `guard_manage` — master, the hook's owner, **or** R2 in full (`can_manage_keys` **and** a
+       `can_manage = true` row on this hook; `404` if invisible / no permission row and not owner/master; `403` if lacking manage).
+     - `guard_dispatch_configuration` — only when `touches_dispatch` (`script_path`, `run_as_user`,
+       `args_template`, `execution_type`, or `ssh_target_id` is `Some`): R2 in full, **with no ownership exception**
+       (`RBAC_MODEL.md`'s Dispatch Configuration clause). An owner whose `can_manage_keys`/manage row has lapsed cannot repoint what or where the hook executes even though it may still edit its description.
+     - `guard_master_for_privileged_hook` — a hook already carrying a non-empty `run_as_user` is
+       master-only to touch *at all*.
+     - `run_as_user` (a non-empty new value) — **master-only**, checked immediately after the guards
+       above and before any other field validation.
+     - `guard_lifecycle_authority` — only when `name` is present (a rename): master or the hook's owner
+       only; managing a hook confers no lifecycle authority.
+     - `owner_key_id` — **master-only**; the only way ownership ever moves.
+  3. **Dispatch & Target Validation (`validate_hook_update`):** When `touches_dispatch` is `true`, compute
+     `effective_execution_type = payload.execution_type.unwrap_or(model.execution_type)` and
+     `effective_ssh_target_id` (`None` if `LOCAL`, else `payload.ssh_target_id.or(model.ssh_target_id)`),
+     run `validate_ssh_dispatch` (`400` if invalid), and **unconditionally** whenever
+     `(effective_execution_type, effective_ssh_target_id)` is `(HookExecutionType::Ssh, Some(target_id))`,
+     enforce `guard_ssh_target_usage` (Master, target `owner_key_id`, or explicit `can_use_in_hook = true`
+     -> `403 Forbidden` otherwise) — **even when `execution_type` and `ssh_target_id` are omitted from
+     the partial update payload**.
 - **Query Parameters:** none.
 - **Request Body** — `UpdateHookPayload` (all optional; `""` on a nullable text field clears it,
   field-absent leaves it untouched):
@@ -249,6 +264,9 @@ is already optional under either verb).
   | `canonical_template` | `Option<String>` | New template override, or `""` to reset to the service default. |
   | `sample_payload_json` | `Option<String>` | New sample, or `""` to clear. Re-validated against the hook's *current* parameter set. |
   | `args_template` | `Option<String>` | New template, or `""` to clear. Re-validated against the hook's *current* parameter set — dispatch configuration. |
+  | `execution_type` | `Option<HookExecutionType>` | New execution mode (`"LOCAL" \| "SSH"`) — dispatch configuration. Switching to `"LOCAL"` clears `ssh_target_id`. |
+  | `ssh_target_id` | `Option<Uuid>` | New SSH target ID (consulted when effective `execution_type = "SSH"`) — dispatch configuration. |
+  | `is_active` | `Option<bool>` | Explicitly activate (`true`) or deactivate (`false`) the hook. |
 
 - **Response `200 OK`** — `HookDetail`.
 - **Errors:** `400` invalid field value or a template now referencing an undeclared parameter; `403`
@@ -521,6 +539,7 @@ Mints a new API key.
   | `canonical_template` | `Option<String>` | no | service default | Refused if `can_manage_keys` is also requested. |
   | `can_manage_keys` | `Option<bool>` | no | `false` | Global key-management scope. **Master-only to set `true`.** |
   | `can_manage_hooks` | `Option<bool>` | no | `false` | Global hook-creation scope. **Master-only to set `true`.** |
+  | `can_manage_ssh` | `Option<bool>` | no | `false` | Global SSH credential & target management scope. **Master-only to set `true`.** |
   | `generate_signing_secret` | `Option<bool>` | no | `true` | `false` mints a bearer-only key with no `key_id`/`signing_secret` pair at all. Refused together with `can_manage_keys: true`. |
 
   **No `is_master` field exists on this payload at all** — master status is never settable through
@@ -554,7 +573,7 @@ Lists keys, at whichever detail level §4 entitles the caller to.
 - **Query Parameters:** none. **Request Body:** none.
 - **Response `200 OK`** — `Vec<ApiKeyView>`, an untagged enum rendering as one of two shapes per entry:
 
-  - **Full** (`ApiKeySummary`): `{ id, name, prefix, key_id: Option<String>, has_signing_secret: bool, hmac_mode, canonical_template: Option<String>, bound_ips: Option<String>, max_concurrent_jobs: i32, is_master: bool, can_manage_keys: bool, can_manage_hooks: bool, parent_key_id: Option<Uuid>, created_at, hook_permissions: Vec<HookPermissionView> }`.
+  - **Full** (`ApiKeySummary`): `{ id, name, prefix, key_id: Option<String>, has_signing_secret: bool, hmac_mode, canonical_template: Option<String>, bound_ips: Option<String>, max_concurrent_jobs: i32, is_master: bool, can_manage_keys: bool, can_manage_hooks: bool, can_manage_ssh: bool, parent_key_id: Option<Uuid>, created_at, hook_permissions: Vec<HookPermissionView> }`.
   - **Minimal** (`MinimalApiKeyView`): `{ id, name, hook_permissions: Vec<HookPermissionView> (shared hooks only), partial: true }`.
 
 - **Errors:** `403` neither master nor `can_manage_keys`.
@@ -581,6 +600,7 @@ Lists keys, at whichever detail level §4 entitles the caller to.
   | `canonical_template` | `Option<String>` | New override, or `""` to reset. Refused if the *effective* `can_manage_keys` is `true`. |
   | `can_manage_keys` | `Option<bool>` | New global scope. Master-only to set `true`. |
   | `can_manage_hooks` | `Option<bool>` | New global scope. Master-only to set `true`. |
+  | `can_manage_ssh` | `Option<bool>` | New global scope. Master-only to set `true`. |
 
 - **Response `200 OK`** — `ApiKeySummary` (full shape, always — this is always the caller's own
   administrable scope).
@@ -696,6 +716,148 @@ Removes a key's entire grant over one hook.
 - **Query Parameters:** none. **Request Body:** none.
 - **Response:** `204 No Content`.
 - **Errors:** `403` no admin standing or R2 failure; `404` no such hook, or no grant row exists.
+
+---
+
+## SSH Credentials & Targets
+
+All `/api/ssh-credentials*` and `/api/ssh-targets*` routes sit behind `auth_middleware`: missing, deleted, or unknown `X-API-Key`, or invalid/stale/replayed `CANONICAL_V1` signatures return `401 Unauthorized`; source IPs outside `bound_ips` behind `TRUSTED_PROXIES` return `403 Forbidden`; unknown JSON fields (`#[serde(deny_unknown_fields)]`) return `400`/`422`.
+
+### `POST /api/ssh-credentials`
+
+Creates a reusable SSH credential (sealed at rest with `SecretCipher`; plaintext secret material is never returned).
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** `is_master || can_manage_ssh` (`403 Forbidden` otherwise). Sets `owner_key_id = Some(key.id)`.
+- **Request Body** — `CreateSshCredentialPayload`: `{ name: String, auth_type: SshAuthType ("KEY" | "PASSWORD"), private_key: Option<String> (required for KEY), passphrase: Option<String>, password: Option<String> (required for PASSWORD) }`.
+- **Response `200 OK`** — `SshCredentialView`: `{ id, name, auth_type, has_private_key, has_passphrase, has_password, owner_key_id, is_owner, created_at, updated_at }`.
+- **Errors:** `400` blank name or missing required secret for `auth_type`; `403` lacking `can_manage_ssh`; `409` duplicate credential name.
+
+### `GET /api/ssh-credentials`
+
+Lists SSH credentials visible to the caller.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** `is_master || can_manage_ssh` (`403` otherwise). Master sees all credentials; non-Master sees only `owner_key_id == key.id`.
+- **Response `200 OK`** — `Vec<SshCredentialView>`.
+
+### `GET /api/ssh-credentials/{id}`
+
+Fetches one SSH credential without secret material.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403` otherwise), then §4 visibility (`404 Not Found` if missing or unowned by non-Master).
+- **Response `200 OK`** — `SshCredentialView`.
+
+### `PUT /api/ssh-credentials/{id}`
+
+Updates an SSH credential in place. Switching `auth_type` clears the other mode's stored secret(s).
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403` otherwise) -> lookup (`404` if missing) -> `is_master || owner_key_id == key.id` (`403` if owned by another key).
+- **Request Body** — `UpdateSshCredentialPayload`: `{ name?: String, auth_type?: SshAuthType, private_key?: String, passphrase?: String, password?: String }` (`""` clears a field, refused if it clears the active mode's required secret).
+- **Response `200 OK`** — `SshCredentialView`.
+- **Errors:** `400`, `403`, `404`, `409`.
+
+### `DELETE /api/ssh-credentials/{id}`
+
+Deletes an unused SSH credential.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403`) -> lookup (`404`) -> `is_master || owner_key_id == key.id` (`403`).
+- **Response:** `204 No Content`.
+- **Errors:** `403`, `404`, `409 Conflict` if referenced by one or more `ssh_targets`.
+
+### `POST /api/ssh-targets`
+
+Creates an SSH target referencing an existing SSH credential.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403`); referenced `credential_id` must exist (`400`) and be owned by the caller unless Master (`403`). Sets `owner_key_id = Some(key.id)`.
+- **Request Body** — `CreateSshTargetPayload`: `{ name: String, host: String, port?: i32 (default 22, 1..=65535), username: String, credential_id: Uuid, host_key_fingerprint?: String ("SHA256:<base64>") }`.
+- **Response `200 OK`** — `SshTargetView`: `{ id, name, host, port, username, credential_id, credential_name, host_key_fingerprint, owner_key_id, is_owner, can_use_in_hook, created_at, updated_at }`.
+- **Errors:** `400`, `403`, `409`.
+
+### `GET /api/ssh-targets`
+
+Lists SSH targets visible to the caller.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** `is_master || can_manage_ssh || can_manage_hooks` (`403` otherwise). Master sees all targets; others see targets they own or hold `can_use_in_hook = true` on.
+- **Response `200 OK`** — `Vec<SshTargetView>`.
+
+### `GET /api/ssh-targets/{id}`
+
+Fetches one SSH target.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh || can_manage_hooks` (`403` otherwise), then §4 visibility (`404 Not Found` if missing, unowned, and ungranted).
+- **Response `200 OK`** — `SshTargetView`.
+
+### `PUT /api/ssh-targets/{id}`
+
+Updates an SSH target.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403`) -> lookup (`404`) -> `is_master || owner_key_id == key.id` (`403`). Changing `credential_id` also requires Master or ownership of the new credential (`403`; `400` if missing).
+- **Request Body** — `UpdateSshTargetPayload`: `{ name?: String, host?: String, port?: i32, username?: String, credential_id?: Uuid, host_key_fingerprint?: String ("" unpins) }`.
+- **Response `200 OK`** — `SshTargetView`.
+- **Errors:** `400`, `403`, `404`, `409`.
+
+### `DELETE /api/ssh-targets/{id}`
+
+Deletes an SSH target and deactivates referencing SSH hooks (`is_active = false`, clearing `ssh_target_id`).
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403`) -> lookup (`404`) -> `is_master || owner_key_id == key.id` (`403`).
+- **Response:** `204 No Content`.
+
+### `POST /api/ssh-targets/fetch-fingerprint`
+
+Connects to a remote `host:port` to observe its SSH host key fingerprint (`SHA256:<base64>`) without authenticating.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** `is_master || can_manage_ssh` (`403`).
+- **Request Body** — `FetchFingerprintPayload`: `{ host: String, port?: i32 (default 22) }`.
+- **Response `200 OK`** — `FetchFingerprintResponse`: `{ success: bool, fingerprint: Option<String>, message: Option<String> }`.
+- **Errors:** `400` blank host or invalid port; `403` lacking `can_manage_ssh`.
+
+### `POST /api/ssh-targets/{id}/test-connection`
+
+Tests connectivity and authentication against a pinned SSH target without running a command. Fails closed without opening an SSH connection when `host_key_fingerprint` is unset (`NULL`), returning `200 OK` with `{"success": false, ...}`.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403 Forbidden`, checked **before** target lookup so callers without `can_manage_ssh` — including former owners whose scope was revoked — cannot probe target UUIDs) -> lookup (`404 Not Found`) -> `is_master || owner_key_id == key.id` (`403 Forbidden`).
+- **Response `200 OK`** — `TestSshConnectionResponse`: `{ success: bool, message: String }`.
+- **Errors:** `403`, `404`.
+
+### `GET /api/ssh-targets/{id}/permissions`
+
+Lists API keys granted hook-usage permission on an SSH target.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403 Forbidden` before target lookup) -> lookup (`404 Not Found`) -> `is_master || owner_key_id == key.id` (`403 Forbidden`).
+- **Response `200 OK`** — `Vec<SshTargetPermissionView>`: `[{ api_key_id, api_key_name, can_use_in_hook, created_at }]`.
+- **Errors:** `403`, `404`.
+
+### `POST /api/ssh-targets/{id}/permissions`
+
+Grants or updates an API key's `can_use_in_hook` permission on an SSH target.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403 Forbidden` before target lookup) -> lookup (`404 Not Found`) -> `is_master || owner_key_id == key.id` (`403 Forbidden`).
+- **Request Body** — `GrantSshTargetPermissionPayload` (`#[serde(deny_unknown_fields)]`): `{ api_key_id: Uuid, can_use_in_hook: bool }`.
+- **Response `200 OK`** — `SshTargetPermissionView`.
+- **Errors:** `400` nonexistent `api_key_id`; `400`/`422` unknown JSON field; `403`; `404`.
+
+### `DELETE /api/ssh-targets/{id}/permissions/{api_key_id}`
+
+Idempotently revokes an API key's permission on an SSH target.
+
+- **Auth:** `auth_middleware`.
+- **RBAC Guard:** Pre-lookup `is_master || can_manage_ssh` (`403 Forbidden` before target lookup) -> lookup (`404 Not Found`) -> `is_master || owner_key_id == key.id` (`403 Forbidden`).
+- **Response:** `204 No Content`.
+- **Errors:** `403`, `404`.
 
 ---
 
@@ -840,6 +1002,10 @@ Returned by every hook-CRUD endpoint (`create_hook`, `list_hooks`, `get_hook`, `
 | `canonical_template` | `Option<String>` | Per-hook `CANONICAL_V1` override, or `null`. |
 | `sample_payload_json` | `Option<String>` | Example body, or `null`. |
 | `args_template` | `Option<String>` | Argument-vector template, or `null`. |
+| `execution_type` | `HookExecutionType` | `"LOCAL" \| "SSH"` — where the hook runs. |
+| `ssh_target_id` | `Option<Uuid>` | Remote SSH target ID when `execution_type = "SSH"`, or `null`. |
+| `is_active` | `bool` | Whether this hook is active and permitted to run. |
+| `disabled_reason` | `Option<String>` | Explanation when deactivated, or `null`. |
 | `webhook_path` | `String` | `/webhook/{percent-encoded name}` — computed fresh from the hook's current name on every response, never stored. A *path*, not a full URL (this server cannot reliably know its own externally-visible scheme/host behind a reverse proxy). |
 
 ### Enums
@@ -847,6 +1013,8 @@ Returned by every hook-CRUD endpoint (`create_hook`, `list_hooks`, `get_hook`, `
 | Enum | Values | Used by |
 | :--- | :--- | :--- |
 | `AuthMode` | `CANONICAL_V1` (default) \| `API_KEY_ONLY` \| `HMAC_ONLY` \| `NONE` | `hooks.auth_mode` |
+| `HookExecutionType` | `LOCAL` (default) \| `SSH` | `hooks.execution_type` |
+| `SshAuthType` | `KEY` \| `PASSWORD` | `ssh_credentials.auth_type` |
 | `HmacMode` | `CANONICAL_V1` (the only value; `BODY_ONLY` was retired) | `api_keys.hmac_mode` |
 | `ExecutionStatus` | `SUCCESS` \| `FAILED` \| `TIMEOUT` | `executions.status` |
 

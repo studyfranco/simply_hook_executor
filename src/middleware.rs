@@ -4,7 +4,6 @@
 use axum::{body::Body, extract::State, http::Request, middleware::Next, response::Response};
 use ipnet::IpNet;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use sha2::{Digest, Sha256};
 
 // Client-address resolution lives in `crate::config` alongside the `TRUSTED_PROXIES` parsing it
 // depends on, mirroring the layout of the reference `simply_ip_vault` implementation so the two can
@@ -45,6 +44,35 @@ pub const HMAC_ONLY_DEFAULT_HEADER: &str = "X-Signature-256";
 /// rejected by the extractor afterwards — paying the memory cost of a payload the daemon had
 /// already decided not to accept.
 const MAX_SIGNED_BODY_BYTES: usize = crate::MAX_REQUEST_BODY_BYTES;
+
+/// Strict Content-Security-Policy matching the bundled zero-build vanilla SPA (no inline scripts,
+/// no inline styles, no external runtime assets, no framing).
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; \
+frame-ancestors 'none'";
+
+/// Adds defense-in-depth HTTP security response headers (`Content-Security-Policy`,
+/// `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) to every response if not
+/// already set by an inner handler.
+pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(
+            CONTENT_SECURITY_POLICY,
+        ));
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    response
+}
 
 /// The resolved client IP for the current request — the rightmost non-proxy `X-Forwarded-For` hop,
 /// `X-Real-IP`, or the raw TCP peer address, per [`crate::config::resolve_client_ip`]. Inserted into
@@ -212,10 +240,15 @@ fn recover_hook_secret(state: &AppState, target: &hook::Model) -> Result<String,
 /// Anything else — including every administrative `/api/*` route, which never reaches this
 /// middleware — returns `None`.
 fn hook_identifier_from_path(path: &str) -> Option<&str> {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    match segments.as_slice() {
-        [identifier] if !identifier.is_empty() => Some(identifier),
-        ["hooks", identifier, "execute" | "test"] => Some(identifier),
+    let mut segments = path.trim_start_matches('/').split('/');
+    match (
+        segments.next()?,
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) {
+        (identifier, None, None, None) if !identifier.is_empty() => Some(identifier),
+        ("hooks", Some(identifier), Some("execute" | "test"), None) => Some(identifier),
         _ => None,
     }
 }
@@ -296,9 +329,7 @@ async fn authenticate_bearer_key(
     let presented_timestamp =
         prevalidate_timestamp_header(headers, state.config.signature_max_age_seconds)?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(presented_key.as_bytes());
-    let key_hash = hex::encode(hasher.finalize());
+    let key_hash = crate::api::support::hash_key(presented_key);
 
     let mut key_record = ApiKey::find()
         .filter(crate::entities::api_key::Column::KeyHash.eq(key_hash))
@@ -474,21 +505,26 @@ fn check_client_network(
     // Authenticate, then authorize: an unauthenticated caller now gets `401` for every key, and
     // learns nothing from it beyond "not authenticated".
     let bound_ips_str = key_record.bound_ips.as_deref().unwrap_or("");
-    let networks: Vec<IpNet> = bound_ips_str
+    let mut has_entries = false;
+    let mut any_match = false;
+    for raw in bound_ips_str
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<IpNet>().or_else(|_| {
-                s.parse::<std::net::IpAddr>()
+    {
+        let net = raw
+            .parse::<IpNet>()
+            .or_else(|_| {
+                raw.parse::<std::net::IpAddr>()
                     .map(|ip| IpNet::from(crate::config::normalize_ip(ip)))
             })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| {
-            tracing::error!("Invalid CIDR in database: {:?}", key_record.bound_ips);
-            AppError::Internal
-        })?;
+            .map_err(|_| {
+                tracing::error!("Invalid CIDR in database: {:?}", key_record.bound_ips);
+                AppError::Internal
+            })?;
+        has_entries = true;
+        any_match |= net.contains(&client_ip);
+    }
 
     // An empty `bound_ips` means "unrestricted" and is the only way to opt out. A key that names
     // ranges is held to them **whatever its scopes** — `is_master` used to bypass this check, which
@@ -496,9 +532,7 @@ fn check_client_network(
     // restriction was decorative while the dashboard displayed it as enforced. A master key that
     // should reach the API from anywhere expresses that by leaving `bound_ips` empty (or listing
     // `0.0.0.0/0,::/0`), not by having the check skipped behind its back.
-    let is_allowed = networks.is_empty() || networks.iter().any(|net| net.contains(&client_ip));
-
-    if !is_allowed {
+    if has_entries && !any_match {
         tracing::warn!(
             key = %key_record.prefix,
             is_master = key_record.is_master,
@@ -510,6 +544,28 @@ fn check_client_network(
     }
 
     Ok(())
+}
+
+async fn run_keyed_request(
+    state: &AppState,
+    mut req: Request<Body>,
+    key_record: crate::entities::api_key::Model,
+    client_ip: std::net::IpAddr,
+    recorded_digest: Option<Vec<u8>>,
+    next: Next,
+) -> Result<Response, AppError> {
+    let key_id = key_record.id;
+    req.extensions_mut().insert(ClientIp(client_ip));
+    req.extensions_mut().insert(key_record);
+
+    let res = next.run(req).await;
+    if res.status().is_server_error()
+        && let Some(digest) = recorded_digest
+    {
+        state.replay_guard.unrecord(key_id, &digest);
+    }
+
+    Ok(res)
 }
 
 /// Enforces API key authentication, CIDR binding, and (when present) body signing for every
@@ -571,21 +627,10 @@ pub(crate) async fn auth_middleware(
             ))
         })?;
 
-    let (mut req, key_record, recorded_digest) =
+    let (req, key_record, recorded_digest) =
         authenticate_bearer_key(&state, &headers, presented_key, client_ip, req).await?;
 
-    let key_id = key_record.id;
-    req.extensions_mut().insert(ClientIp(client_ip));
-    req.extensions_mut().insert(key_record);
-
-    let res = next.run(req).await;
-    if res.status().is_server_error()
-        && let Some(digest) = recorded_digest
-    {
-        state.replay_guard.unrecord(key_id, &digest);
-    }
-
-    Ok(res)
+    run_keyed_request(&state, req, key_record, client_ip, recorded_digest, next).await
 }
 
 /// Carries the target hook into request extensions when [`invocation_auth_middleware`] has already
@@ -676,22 +721,11 @@ pub(crate) async fn invocation_auth_middleware(
             req.extensions_mut().insert(InvocationHook(target));
         }
 
-        let (mut req, key_record, recorded_digest) =
+        let (req, key_record, recorded_digest) =
             authenticate_bearer_key(&state, &headers, presented_key, client_ip, req)
                 .await
                 .map_err(uniformize_keyed_auth_failure)?;
-        let key_id = key_record.id;
-        req.extensions_mut().insert(ClientIp(client_ip));
-        req.extensions_mut().insert(key_record);
-
-        let res = next.run(req).await;
-        if res.status().is_server_error()
-            && let Some(digest) = recorded_digest
-        {
-            state.replay_guard.unrecord(key_id, &digest);
-        }
-
-        Ok(res)
+        run_keyed_request(&state, req, key_record, client_ip, recorded_digest, next).await
     } else {
         let identifier = identifier.ok_or_else(invocation_unauthorized)?;
         let target = crate::api::support::resolve_hook(&state.db, identifier)

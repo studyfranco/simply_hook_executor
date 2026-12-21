@@ -33,14 +33,10 @@
                     <input type="password" id="login-signing-secret" placeholder="Enter the key's signing secret..." required class="input-field" autocomplete="off">
                     <span class="text-muted text-sm">
                         Every request is signed with HMAC-SHA256 over
-                        <code>METHOD + PATH_AND_QUERY + TIMESTAMP + BODY</code> and sent as
-                        <code>X-API-Key</code>, <code>X-Timestamp</code> and
-                        <code>X-Signature-256</code>. Signing uses the browser's Web Crypto API over
-                        <strong>HTTPS or on localhost</strong>, and an identical built-in fallback on
-                        a plain-HTTP LAN address, where Web Crypto is not exposed at all. Third-party
-                        webhook senders that cannot sign this way authenticate against a hook's own
-                        <code>HMAC_ONLY</code> mode instead, keyless — this dashboard always uses a
-                        real API key.
+                        <code>METHOD + PATH_AND_QUERY + TIMESTAMP + BODY</code> as
+                        <code>X-API-Key</code>, <code>X-Timestamp</code>, and
+                        <code>X-Signature-256</code> (using Web Crypto over HTTPS/localhost, or the
+                        built-in pure-JS SHA-256 fallback over plain HTTP).
                     </span>
                 </div>
                 <div class="form-group">
@@ -48,14 +44,12 @@
                     <input type="text" id="login-api-base" placeholder="/api" class="input-field" autocomplete="off">
                     <span class="text-muted text-sm">
                         Leave blank unless a reverse proxy rewrites the path. Signatures must cover the path the
-                        <em>server</em> sees: if the proxy strips a prefix (<code>/hook_executor/api/hooks</code> →
-                        <code>/api/hooks</code>), keep <code>/api</code>; if it forwards the prefix untouched, set
-                        <code>/hook_executor/api</code>. Requests themselves are always sent relative to this page.
+                        <em>server</em> sees (e.g. <code>/api</code> if stripped, or <code>/hook_executor/api</code> if preserved).
                     </span>
                 </div>
-                <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
+                <button type="submit" id="login-submit-btn" class="btn btn-primary">Unlock Dashboard</button>
             </form>
-            <div id="login-error" class="message error hidden"></div>
+            <div id="login-error" class="message error hidden" role="alert" aria-live="assertive"></div>
         </div>
     </div>
 
@@ -69,33 +63,32 @@
             </div>
             <div class="header-actions">
                 <span id="current-key-tier" class="identity-pill"></span>
-                <button id="refresh-btn" class="btn btn-secondary btn-sm">Refresh</button>
-                <button id="logout-btn" class="btn btn-logout btn-sm">Logout</button>
+                <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">Refresh</button>
+                <button type="button" id="logout-btn" class="btn btn-logout btn-sm">Logout</button>
             </div>
         </header>
 
         <!-- Tab Navigation -->
-        <nav class="tab-nav" role="tablist">
-            <button class="tab-btn active" data-tab="hooks" id="hooks-tab-btn" role="tab" aria-selected="true">Hooks &amp; Runner</button>
-            <button class="tab-btn" data-tab="executions" role="tab" aria-selected="false">Execution History</button>
-            <button class="tab-btn" data-tab="keys" id="keys-tab-btn" role="tab" aria-selected="false">API Keys &amp; Permissions</button>
-            <button class="tab-btn" data-tab="ssh" id="ssh-tab-btn" role="tab" aria-selected="false">SSH Infrastructure</button>
-            <button class="tab-btn" data-tab="settings" id="settings-tab-btn" role="tab" aria-selected="false">System Settings</button>
-            <button class="tab-btn" data-tab="audit" id="audit-tab-btn" role="tab" aria-selected="false">Audit Logs</button>
+        <nav class="tab-nav" role="tablist" aria-label="Dashboard sections">
+            <button type="button" class="tab-btn active" data-tab="hooks" id="hooks-tab-btn" role="tab" aria-selected="true" aria-controls="tab-hooks">Hooks &amp; Runner</button>
+            <button type="button" class="tab-btn" data-tab="executions" id="executions-tab-btn" role="tab" aria-selected="false" aria-controls="tab-executions">Execution History</button>
+            <button type="button" class="tab-btn" data-tab="keys" id="keys-tab-btn" role="tab" aria-selected="false" aria-controls="tab-keys">API Keys &amp; Permissions</button>
+            <button type="button" class="tab-btn" data-tab="ssh" id="ssh-tab-btn" role="tab" aria-selected="false" aria-controls="tab-ssh">SSH Infrastructure</button>
+            <button type="button" class="tab-btn" data-tab="settings" id="settings-tab-btn" role="tab" aria-selected="false" aria-controls="tab-settings">System Settings</button>
+            <button type="button" class="tab-btn" data-tab="audit" id="audit-tab-btn" role="tab" aria-selected="false" aria-controls="tab-audit">Audit Logs</button>
         </nav>
       </div>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: Hooks & Runner                             -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-hooks" class="tab-panel active">
+      <main class="dashboard-main">
+        <!-- TAB: Hooks & Runner -->
+        <section id="tab-hooks" class="tab-panel active" role="tabpanel" aria-labelledby="hooks-tab-btn">
             <div class="admin-grid">
                 <section class="card list-section">
                     <div class="list-header">
                         <h2>Hooks</h2>
-                        <div style="display:flex;gap:0.75rem;align-items:center;flex:1;justify-content:flex-end;flex-wrap:wrap;">
+                        <div class="hooks-header-controls">
                             <div class="filters">
-                                <input type="text" id="hooks-name-filter" class="input-field" placeholder="Filter by name or description...">
+                                <input type="text" id="hooks-name-filter" class="input-field" placeholder="Filter by name or description..." aria-label="Filter hooks by name or description">
                             </div>
                             <button type="button" id="btn-open-create-hook-modal" class="btn btn-primary">+ Create Hook</button>
                         </div>
@@ -115,7 +108,7 @@
                         <table class="data-table">
                             <thead>
                                 <tr>
-                                    <th><input type="checkbox" id="select-all-hooks" title="Select all"></th>
+                                    <th><input type="checkbox" id="select-all-hooks" title="Select all" aria-label="Select all hooks"></th>
                                     <th>Name</th>
                                     <th>Script Path</th>
                                     <th>Runs As</th>
@@ -135,15 +128,13 @@
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: Execution History                          -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-executions" class="tab-panel">
+        <!-- TAB: Execution History -->
+        <section id="tab-executions" class="tab-panel" role="tabpanel" aria-labelledby="executions-tab-btn">
             <section class="stat-grid">
                 <div class="stat-tile">
-                    <span class="stat-label" title="Matches the current hook/API key/date filters, across the whole dataset — not only what has been fetched into this page.">Total Executions</span>
+                    <span class="stat-label" title="Matches the current hook/API key/date filters, across the whole dataset.">Total Executions</span>
                     <span class="stat-value" id="stat-total">0</span>
                 </div>
                 <div class="stat-tile stat-success">
@@ -159,7 +150,7 @@
                     <span class="stat-value" id="stat-timeout">0</span>
                 </div>
                 <div class="stat-tile">
-                    <span class="stat-label" title="Sampled from the most recently loaded page of results, not the whole dataset.">Avg duration</span>
+                    <span class="stat-label" title="Sampled from the most recently loaded page of results.">Avg duration</span>
                     <span class="stat-value" id="stat-duration">–</span>
                 </div>
             </section>
@@ -170,19 +161,19 @@
                         <h2>Execution History</h2>
                         <div class="filters">
                             <div class="combobox" id="exec-hook-filter-combobox">
-                                <input type="text" id="exec-hook-filter" placeholder="Filter by hook..." class="input-field combobox-input" autocomplete="off">
+                                <input type="text" id="exec-hook-filter" placeholder="Filter by hook..." aria-label="Filter executions by hook" class="input-field combobox-input" autocomplete="off">
                                 <div class="combobox-menu hidden"></div>
                             </div>
-                            <input type="text" id="exec-key-filter" class="input-field" placeholder="Filter by API key (name or id)...">
-                            <select id="exec-status-filter" class="input-field select-field">
+                            <input type="text" id="exec-key-filter" class="input-field" placeholder="Filter by API key (name or id)..." aria-label="Filter executions by API key">
+                            <select id="exec-status-filter" class="input-field select-field" aria-label="Filter executions by status">
                                 <option value="">All Statuses</option>
                                 <option value="SUCCESS">Success</option>
                                 <option value="FAILED">Failed</option>
                                 <option value="TIMEOUT">Timeout</option>
                             </select>
-                            <input type="datetime-local" id="exec-since-filter" class="input-field" title="Since (inclusive)">
-                            <input type="datetime-local" id="exec-until-filter" class="input-field" title="Until (inclusive)">
-                            <button type="button" id="exec-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)">🔍</button>
+                            <input type="datetime-local" id="exec-since-filter" class="input-field" title="Since (inclusive)" aria-label="Filter executions since date and time">
+                            <input type="datetime-local" id="exec-until-filter" class="input-field" title="Until (inclusive)" aria-label="Filter executions until date and time">
+                            <button type="button" id="exec-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)" aria-label="Search executions">🔍</button>
                             <button type="button" id="exec-clear-filters-btn" class="btn btn-secondary btn-sm">Clear</button>
                         </div>
                     </div>
@@ -195,7 +186,7 @@
                         <table class="data-table">
                             <thead>
                                 <tr>
-                                    <th><input type="checkbox" id="select-all-executions" title="Select all"></th>
+                                    <th><input type="checkbox" id="select-all-executions" title="Select all" aria-label="Select all executions"></th>
                                     <th>Time</th>
                                     <th>Hook</th>
                                     <th>API Key</th>
@@ -215,16 +206,16 @@
                     </div>
 
                     <div class="pagination">
-                        <button id="exec-btn-jump-back" class="btn btn-icon" title="Back 5 pages" disabled>&laquo;&nbsp;5</button>
-                        <button id="exec-btn-prev" class="btn btn-icon" title="Previous page" disabled>&lsaquo;</button>
+                        <button type="button" id="exec-btn-jump-back" class="btn btn-icon" title="Back 5 pages" aria-label="Back 5 pages" disabled>&laquo;&nbsp;5</button>
+                        <button type="button" id="exec-btn-prev" class="btn btn-icon" title="Previous page" aria-label="Previous page" disabled>&lsaquo;</button>
                         <span class="page-jumper">
                             Page
                             <input type="number" id="exec-page-input" class="input-field page-input" min="1" value="1"
                                 inputmode="numeric" aria-label="Go to page">
                             of <span id="exec-page-total">1</span>
                         </span>
-                        <button id="exec-btn-next" class="btn btn-icon" title="Next page">&rsaquo;</button>
-                        <button id="exec-btn-jump-forward" class="btn btn-icon" title="Forward 5 pages">5&nbsp;&raquo;</button>
+                        <button type="button" id="exec-btn-next" class="btn btn-icon" title="Next page" aria-label="Next page">&rsaquo;</button>
+                        <button type="button" id="exec-btn-jump-forward" class="btn btn-icon" title="Forward 5 pages" aria-label="Forward 5 pages">5&nbsp;&raquo;</button>
                         <span id="exec-pagination-spinner" class="pagination-spinner hidden" aria-hidden="true"></span>
                         <span id="exec-total-count" class="text-muted text-sm"></span>
                         <label for="exec-page-size" class="text-muted text-sm">Per page:</label>
@@ -237,12 +228,10 @@
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: API Keys & Permissions                     -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-keys" class="tab-panel">
+        <!-- TAB: API Keys & Permissions -->
+        <section id="tab-keys" class="tab-panel" role="tabpanel" aria-labelledby="keys-tab-btn">
             <div class="admin-grid">
                 <section class="card admin-section list-section">
                     <div class="list-header">
@@ -262,7 +251,7 @@
                         <table class="data-table">
                             <thead>
                                 <tr>
-                                    <th><input type="checkbox" id="select-all-keys" title="Select all"></th>
+                                    <th><input type="checkbox" id="select-all-keys" title="Select all" aria-label="Select all API keys"></th>
                                     <th>Name</th>
                                     <th>Tier</th>
                                     <th>Mode</th>
@@ -281,12 +270,10 @@
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: SSH Infrastructure                         -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-ssh" class="tab-panel">
+        <!-- TAB: SSH Infrastructure -->
+        <section id="tab-ssh" class="tab-panel" role="tabpanel" aria-labelledby="ssh-tab-btn">
             <div class="admin-grid">
                 <section class="card admin-section list-section">
                     <div class="list-header">
@@ -294,9 +281,8 @@
                         <button type="button" id="btn-open-create-ssh-credential" class="btn btn-primary">+ Add SSH Credential</button>
                     </div>
                     <p class="subtitle">
-                        Reusable SSH authentication material for remote execution targets. Master keys only — an SSH
-                        credential can authenticate against infrastructure outside this service entirely, so it is not
-                        delegable via Create Hooks the way ordinary hook management is.
+                        Reusable SSH authentication material for remote execution targets. Manageable by Master and
+                        keys granted <code>can_manage_ssh</code> (each non-Master key manages its own credentials).
                     </p>
 
                     <div class="table-container mt-4">
@@ -351,12 +337,10 @@
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: System Settings                            -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-settings" class="tab-panel">
+        <!-- TAB: System Settings -->
+        <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="settings-tab-btn">
             <div class="admin-grid">
                 <section class="card admin-section">
                     <h2>Runtime Configuration</h2>
@@ -365,7 +349,7 @@
                         <p class="text-muted text-sm">Loading settings...</p>
                     </div>
 
-                    <div class="mt-4 pt-4" style="border-top: 1px solid var(--border);">
+                    <div class="mt-4 pt-4 section-divider">
                         <h4>Purge Execution History</h4>
                         <p class="subtitle text-sm">Run the retention sweep now, instead of waiting for the background worker.</p>
                         <form id="form-purge" class="admin-form">
@@ -382,12 +366,11 @@
                         </form>
                     </div>
 
-                    <div class="mt-4 pt-4" style="border-top: 1px solid var(--border);">
+                    <div class="mt-4 pt-4 section-divider">
                         <h4>Empty Hook Trash</h4>
                         <p class="subtitle text-sm">
                             Deleting a hook only moves it to the trash — its parameters, permissions, and full execution
-                            history survive until the retention window above passes, or until purged here. This drops
-                            everything the sweep would eventually drop, immediately, for hooks already past that window.
+                            history survive until the retention window above passes, or until purged here.
                         </p>
                         <div class="form-actions">
                             <button type="button" id="btn-purge-hooks" class="btn btn-danger">Purge Deleted Hooks Now</button>
@@ -395,23 +378,17 @@
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
 
-        <!-- ═══════════════════════════════════════════════ -->
-        <!-- TAB: Audit Logs                                 -->
-        <!-- ═══════════════════════════════════════════════ -->
-        <main id="tab-audit" class="tab-panel">
+        <!-- TAB: Audit Logs -->
+        <section id="tab-audit" class="tab-panel" role="tabpanel" aria-labelledby="audit-tab-btn">
             <div class="admin-grid">
                 <section class="card admin-section audit-section">
                     <h2>Audit Logs</h2>
                     <p class="subtitle">Every mutating configuration change — key, hook, SSH, and permission updates. Hook execution has its own history on the Executions tab, not here. Master keys only.</p>
 
                     <div class="filters mb-4">
-                        <!-- Exact match server-side (audit_log::Column::Action.eq), so a free-text
-                             field with suggestions beats a dropdown: the action namespace has no
-                             fixed enum to enumerate (see audit.rs's own "non-exhaustive" note), and
-                             a dropdown could only ever offer what happens to have loaded already. -->
-                        <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action...">
+                        <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action..." aria-label="Filter audit logs by action">
                         <datalist id="audit-action-options">
                             <option value="HOOK_CREATE"></option>
                             <option value="HOOK_UPDATE"></option>
@@ -439,11 +416,11 @@
                             <option value="EXECUTION_DELETE"></option>
                             <option value="EXECUTION_PURGE"></option>
                         </datalist>
-                        <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP...">
-                        <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name or id)...">
-                        <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)">
-                        <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)">
-                        <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)">🔍</button>
+                        <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP..." aria-label="Filter audit logs by client IP">
+                        <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name or id)..." aria-label="Filter audit logs by API key">
+                        <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)" aria-label="Filter audit logs since date and time">
+                        <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)" aria-label="Filter audit logs until date and time">
+                        <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)" aria-label="Search audit logs">🔍</button>
                         <button type="button" id="audit-clear-filters-btn" class="btn btn-secondary btn-sm">Clear</button>
                     </div>
 
@@ -467,19 +444,23 @@
                         </table>
                     </div>
                     <div class="pagination">
-                        <button id="audit-btn-prev" class="btn btn-icon" disabled>&laquo; Prev</button>
+                        <button type="button" id="audit-btn-prev" class="btn btn-icon" aria-label="Previous audit page" disabled>&laquo; Prev</button>
                         <span id="audit-page-indicator">Page 1</span>
-                        <button id="audit-btn-next" class="btn btn-icon">Next &raquo;</button>
+                        <button type="button" id="audit-btn-next" class="btn btn-icon" aria-label="Next audit page">Next &raquo;</button>
                     </div>
                 </section>
             </div>
-        </main>
+        </section>
+      </main>
     </div>
 
     <!-- Execution Detail Modal -->
-    <div id="execution-modal" class="modal-overlay hidden">
+    <div id="execution-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="execution-modal-title">
         <div class="modal-card modal-card-wide card">
-            <h3>Execution Detail</h3>
+            <div class="modal-header">
+                <h3 id="execution-modal-title">Execution Detail</h3>
+                <button type="button" id="execution-modal-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
             <div id="execution-modal-body"></div>
             <div class="form-actions mt-4">
                 <button type="button" id="execution-modal-close" class="btn btn-primary">Close</button>
@@ -488,15 +469,16 @@
     </div>
 
     <!-- Hook Parameters Modal -->
-    <div id="params-modal" class="modal-overlay hidden">
+    <div id="params-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="params-modal-title">
         <div class="modal-card modal-card-wide card">
-            <h3 id="params-modal-title">Hook Parameters</h3>
+            <div class="modal-header">
+                <h3 id="params-modal-title">Hook Parameters</h3>
+                <button type="button" id="params-modal-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
             <p class="subtitle">Parameters are injected as <code>HOOK_PARAM_&lt;KEY&gt;</code> and, in this order, as positional CLI arguments.</p>
 
             <form id="form-add-param" class="admin-form">
                 <input type="hidden" id="params-modal-hook-id">
-                <!-- Empty means "creating a new parameter"; set means "editing this one" — one form
-                     serves both, since the fields and validation are identical either way. -->
                 <input type="hidden" id="param-edit-id">
                 <div class="form-grid">
                     <div class="form-group">
@@ -535,11 +517,11 @@
             </div>
 
             <div class="form-group mt-4">
-                <label>Live Command Preview</label>
+                <span class="output-label">Live Command Preview</span>
                 <pre id="params-modal-command-preview" class="help-code-block font-mono text-sm"></pre>
                 <span class="text-muted text-sm">
-                    Using this hook's own sample payload where set, falling back to each parameter's default, or a
-                    <code>&lt;key&gt;</code> placeholder for neither. Advisory only.
+                    Using this hook's sample payload where set, falling back to each parameter's default, or a
+                    <code>&lt;key&gt;</code> placeholder. Advisory only.
                 </span>
             </div>
 
@@ -549,21 +531,16 @@
         </div>
     </div>
 
-    <!--
-      JSON Payload Extractor: paste a sample webhook body, discover its top-level keys, and create
-      them as parameters for the hook currently open in the Parameters modal above — without typing
-      each param_key by hand or guessing what a real sender's payload looks like.
-    -->
-    <div id="json-extractor-modal" class="modal-overlay hidden">
+    <!-- JSON Payload Extractor Modal -->
+    <div id="json-extractor-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="json-extractor-modal-title">
         <div class="modal-card modal-card-wide card">
             <div class="modal-header">
-                <h3>Extract Parameters from a Sample Payload</h3>
+                <h3 id="json-extractor-modal-title">Extract Parameters from a Sample Payload</h3>
                 <button type="button" id="json-extractor-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
             <p class="subtitle">
-                Paste a sample webhook JSON body. Its top-level keys become candidate parameters — each maps to
-                <code>HOOK_PARAM_&lt;KEY&gt;</code>, exactly like one added by hand. Nested objects/arrays are shown
-                as read-only preview only: a parameter value must be a flat string, so pick a leaf field instead.
+                Paste a sample webhook JSON body. Flat top-level keys become candidate parameters mapped to
+                <code>HOOK_PARAM_&lt;KEY&gt;</code>.
             </p>
             <div class="form-group">
                 <label for="json-extractor-input">Sample Payload</label>
@@ -572,22 +549,19 @@
             <div class="form-actions">
                 <button type="button" id="json-extractor-parse-btn" class="btn btn-secondary">Parse Payload</button>
             </div>
-            <div id="json-extractor-error" class="message error hidden mt-2"></div>
+            <div id="json-extractor-error" class="message error hidden mt-2" role="alert" aria-live="polite"></div>
             <div id="json-extractor-results" class="mt-4"></div>
         </div>
     </div>
 
-    <!-- Edit Hook Modal -->
-    <!--
-      The single "Hook Configuration" modal: it serves both Create and Edit, distinguished only by
-      whether `#edit-hook-id` carries a value (empty = create). One shared field set, rather than a
-      near-duplicate inline create form, is the whole point — `syncHookAuthFields`/
-      `renderCommandPreview` were already written to be prefix-parameterized for exactly this reuse.
-    -->
-    <div id="edit-hook-modal" class="modal-overlay hidden">
+    <!-- Create / Edit Hook Modal -->
+    <div id="edit-hook-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-hook-modal-title">
         <div class="modal-card modal-card-wide card">
-            <h3 id="edit-hook-modal-title">Edit Hook</h3>
-            <div id="edit-hook-deactivated-banner" class="message error hidden mt-2 mb-2"></div>
+            <div class="modal-header">
+                <h3 id="edit-hook-modal-title">Edit Hook</h3>
+                <button type="button" id="edit-hook-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
+            <div id="edit-hook-deactivated-banner" class="message error hidden mt-2 mb-2" role="alert"></div>
             <form id="form-edit-hook">
                 <input type="hidden" id="edit-hook-id">
                 <div class="form-grid">
@@ -595,7 +569,7 @@
                         <label for="edit-hook-name">Hook Name <span>*</span></label>
                         <input type="text" id="edit-hook-name" required class="input-field"
                             pattern="[A-Za-z0-9._~-]+"
-                            title="Only letters, digits, '.', '_', '-', and '~' are allowed — hooks are invocable by name at /webhook/{name}, so the name is also a URL path segment.">
+                            title="Only letters, digits, '.', '_', '-', and '~' are allowed — hooks are invocable by name at /webhook/{name}.">
                     </div>
                     <div class="form-group">
                         <label for="edit-hook-timeout">Timeout (seconds) <span>*</span></label>
@@ -604,17 +578,13 @@
                     <div class="form-group col-span-2">
                         <label for="edit-hook-script-path">Script Path <span>*</span></label>
                         <input type="text" id="edit-hook-script-path" placeholder="/usr/local/bin/ban.sh" required class="input-field">
-                        <span class="text-muted text-sm" id="edit-hook-script-path-hint">Absolute path to a single executable — never a shell command line. Arguments come from Parameters and the Arguments Template below, never from text typed here.</span>
+                        <span class="text-muted text-sm" id="edit-hook-script-path-hint">Absolute path to a single executable — never a shell command line.</span>
                     </div>
                     <div class="form-group col-span-2">
                         <label for="edit-hook-args-template">Arguments Template</label>
                         <input type="text" id="edit-hook-args-template" class="input-field font-mono" placeholder="add bad_ip ${target_ip}" autocomplete="off" spellcheck="false">
                         <span class="text-muted text-sm">
-                            Optional. Tokenized on whitespace at execution time; each token's <code>$var</code>/<code>${var}</code>
-                            references are substituted from the resolved parameter of that name — every variable referenced here
-                            must be one of this hook's declared Parameters. Leave blank to pass every resolved parameter as a
-                            plain positional argument instead (the pre-existing behavior). Never a shell: substitution produces
-                            complete argument-vector entries, never a re-parsed string.
+                            Optional whitespace-tokenized argument template; <code>$var</code>/<code>${var}</code> substitute declared Parameters without shell parsing.
                         </span>
                     </div>
                     <div class="form-group">
@@ -630,9 +600,7 @@
                             <option value="">-- Select SSH Target --</option>
                         </select>
                         <span class="text-muted text-sm">
-                            The remote host this hook's script executes on, from SSH Infrastructure &gt; SSH Targets.
-                            Deleting a still-referenced target is refused, and switching back to Local always clears
-                            this.
+                            Remote host from SSH Infrastructure &gt; SSH Targets. Switching back to Local clears this target.
                         </span>
                     </div>
                     <div class="form-group col-span-2">
@@ -651,17 +619,6 @@
                         <label for="edit-hook-auth-mode">Hook Auth Mode <span>*</span>
                             <button type="button" class="btn-help-trigger" id="edit-hook-auth-help-btn" title="Explain hook authentication" aria-label="Explain hook authentication">?</button>
                         </label>
-                        <!--
-                          Exactly three options: which execution-policy CANONICAL_V1/API_KEY_ONLY
-                          distinction used to exist here (both meant "a valid API key required",
-                          differing only in a documented keyed-caller intent nobody set from this
-                          UI) conflated a key's *own* auth type with the hook's keyless policy. A
-                          hook already stored as API_KEY_ONLY keeps working and is not silently
-                          migrated on save — `applyLegacyAuthModeOption` injects a fourth, clearly-
-                          labelled "legacy" option only when that hook's *current* mode is
-                          API_KEY_ONLY, so an operator explicitly chooses to move off it rather than
-                          having the dropdown default away from it unnoticed.
-                        -->
                         <select id="edit-hook-auth-mode" class="input-field select-field">
                             <option value="CANONICAL_V1">Standard API Key Required (CANONICAL_V1)</option>
                             <option value="HMAC_ONLY">External Webhook HMAC Signature (HMAC_ONLY)</option>
@@ -698,14 +655,13 @@
                     <label for="edit-hook-sample-payload">Sample JSON Payload</label>
                     <textarea id="edit-hook-sample-payload" class="input-field font-mono" rows="4" placeholder='{"target_ip": "203.0.113.5", "reason": "abuse"}' spellcheck="false"></textarea>
                     <span class="text-muted text-sm">
-                        Every declared parameter's key must appear here as a top-level field. Clear it (empty) to remove
-                        the sample entirely.
+                        Every declared parameter's key must appear here as a top-level field. Clear to remove the sample.
                     </span>
                 </div>
                 <div class="form-group mt-2" id="edit-hook-command-preview-group">
-                    <label>Live Command Preview</label>
+                    <span class="output-label">Live Command Preview</span>
                     <pre id="edit-hook-command-preview" class="help-code-block font-mono text-sm"></pre>
-                    <span class="text-muted text-sm">Advisory only — computed client-side, not what the daemon validates at execution time.</span>
+                    <span class="text-muted text-sm">Advisory only — computed client-side.</span>
                 </div>
 
                 <div class="form-actions mt-4">
@@ -717,10 +673,10 @@
     </div>
 
     <!-- Edit API Key Modal -->
-    <div id="edit-key-modal" class="modal-overlay hidden">
+    <div id="edit-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-key-modal-title">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h3>Edit API Key</h3>
+                <h3 id="edit-key-modal-title">Edit API Key</h3>
                 <button type="button" id="edit-key-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
             <form id="form-edit-key" class="admin-form">
@@ -736,13 +692,13 @@
                     </div>
                     <div class="form-group col-span-2">
                         <label for="edit-key-bound-ips">Bound IPs (CIDR, IP, or hostname)</label>
-                        <input type="text" id="edit-key-bound-ips" class="input-field" placeholder="e.g. 127.0.0.1/32, 10.0.0.0/8">
+                        <input type="text" id="edit-key-bound-ips" class="input-field" placeholder="e.g. 127.0.0.1/32, 192.0.2.0/24">
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>Signature Mode</label>
+                    <span class="output-label">Signature Mode</span>
                     <div id="edit-key-hmac-mode-display" class="font-mono text-sm"></div>
-                    <span class="text-muted text-sm"><code>hmac_mode</code> is fixed at creation and cannot be changed — every key signs <code>CANONICAL_V1</code>, the only scheme this service has.</span>
+                    <span class="text-muted text-sm"><code>hmac_mode</code> is fixed at creation (<code>CANONICAL_V1</code>).</span>
                 </div>
                 <div class="form-group">
                     <label for="edit-key-canonical-template">Custom Canonical Template</label>
@@ -750,7 +706,7 @@
                     <span class="text-muted text-sm">Send blank to reset to the service-wide default. Refused if <strong>Manage Keys</strong> is also set.</span>
                 </div>
                 <div class="form-group mt-3">
-                    <label>Global Rights</label>
+                    <span class="output-label">Global Rights</span>
                     <div class="permissions-grid" id="edit-key-master-only-scopes">
                         <label class="checkbox-container">
                             <input type="checkbox" id="edit-key-can-manage-keys">
@@ -801,7 +757,7 @@
                     </div>
                 </div>
                 <div class="form-group mt-3">
-                    <label>Hook Permissions</label>
+                    <span class="output-label">Hook Permissions</span>
                     <div class="permissions-grid">
                         <label class="checkbox-container" title="Run the hook">
                             <input type="checkbox" id="manage-rights-execute" checked>
@@ -811,7 +767,7 @@
                             <input type="checkbox" id="manage-rights-manage">
                             <span class="checkmark"></span> Manage
                         </label>
-                        <label class="checkbox-container" title="Read this hook's execution history, including runs made by other keys. Read-only: it never permits deleting a record.">
+                        <label class="checkbox-container" title="Read this hook's execution history, including runs made by other keys.">
                             <input type="checkbox" id="manage-rights-view-execution">
                             <span class="checkmark"></span> View History
                         </label>
@@ -868,40 +824,42 @@
     </div>
 
     <!-- Edit SSH Credential Modal -->
-    <div id="edit-ssh-credential-modal" class="modal-overlay hidden">
+    <div id="edit-ssh-credential-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-ssh-credential-modal-title">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h3>Edit SSH Credential</h3>
+                <h3 id="edit-ssh-credential-modal-title">Edit SSH Credential</h3>
                 <button type="button" id="edit-ssh-credential-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
             <form id="form-edit-ssh-credential">
                 <input type="hidden" id="edit-ssh-credential-id">
-                <div class="form-group">
-                    <label for="edit-ssh-credential-name">Name <span>*</span></label>
-                    <input type="text" id="edit-ssh-credential-name" required class="input-field">
+                <div class="form-grid">
+                    <div class="form-group">
+                        <label for="edit-ssh-credential-name">Name <span>*</span></label>
+                        <input type="text" id="edit-ssh-credential-name" required class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-ssh-credential-auth-type">Auth Type <span>*</span></label>
+                        <select id="edit-ssh-credential-auth-type" class="input-field select-field">
+                            <option value="KEY">Private Key</option>
+                            <option value="PASSWORD">Password</option>
+                        </select>
+                    </div>
+                    <div class="form-group col-span-2" id="edit-ssh-credential-key-group">
+                        <label for="edit-ssh-credential-private-key">Private Key</label>
+                        <textarea id="edit-ssh-credential-private-key" class="input-field font-mono" rows="4" placeholder="leave blank to keep the current key" autocomplete="off" spellcheck="false"></textarea>
+                        <span class="text-muted text-sm" id="edit-ssh-credential-key-status"></span>
+                    </div>
+                    <div class="form-group col-span-2" id="edit-ssh-credential-passphrase-group">
+                        <label for="edit-ssh-credential-passphrase">Passphrase</label>
+                        <input type="password" id="edit-ssh-credential-passphrase" class="input-field" placeholder="leave blank to keep the current passphrase" autocomplete="off">
+                    </div>
+                    <div class="form-group col-span-2 hidden" id="edit-ssh-credential-password-group">
+                        <label for="edit-ssh-credential-password">Password</label>
+                        <input type="password" id="edit-ssh-credential-password" class="input-field" placeholder="leave blank to keep the current password" autocomplete="off">
+                        <span class="text-muted text-sm" id="edit-ssh-credential-password-status"></span>
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="edit-ssh-credential-auth-type">Auth Type <span>*</span></label>
-                    <select id="edit-ssh-credential-auth-type" class="input-field select-field">
-                        <option value="KEY">Private Key</option>
-                        <option value="PASSWORD">Password</option>
-                    </select>
-                </div>
-                <div class="form-group" id="edit-ssh-credential-key-group">
-                    <label for="edit-ssh-credential-private-key">Private Key</label>
-                    <textarea id="edit-ssh-credential-private-key" class="input-field font-mono" rows="4" placeholder="leave blank to keep the current key" autocomplete="off" spellcheck="false"></textarea>
-                    <span class="text-muted text-sm" id="edit-ssh-credential-key-status"></span>
-                </div>
-                <div class="form-group" id="edit-ssh-credential-passphrase-group">
-                    <label for="edit-ssh-credential-passphrase">Passphrase</label>
-                    <input type="password" id="edit-ssh-credential-passphrase" class="input-field" placeholder="leave blank to keep the current passphrase" autocomplete="off">
-                </div>
-                <div class="form-group hidden" id="edit-ssh-credential-password-group">
-                    <label for="edit-ssh-credential-password">Password</label>
-                    <input type="password" id="edit-ssh-credential-password" class="input-field" placeholder="leave blank to keep the current password" autocomplete="off">
-                    <span class="text-muted text-sm" id="edit-ssh-credential-password-status"></span>
-                </div>
-                <div class="form-actions">
+                <div class="form-actions mt-4">
                     <button type="button" id="edit-ssh-credential-cancel" class="btn btn-cancel">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Changes</button>
                 </div>
@@ -931,7 +889,7 @@
                     </div>
                     <div class="form-group">
                         <label for="ssh-target-host">Host <span>*</span></label>
-                        <input type="text" id="ssh-target-host" placeholder="e.g. 10.0.0.5" required class="input-field">
+                        <input type="text" id="ssh-target-host" placeholder="e.g. 198.51.100.10" required class="input-field">
                     </div>
                     <div class="form-group">
                         <label for="ssh-target-port">Port</label>
@@ -948,10 +906,7 @@
                             <button type="button" id="ssh-target-fetch-fingerprint-btn" class="btn btn-secondary">Fetch Fingerprint</button>
                         </div>
                         <span class="text-muted text-sm">
-                            Fetches the host key currently offered by the Host/Port above — connects, records the key,
-                            and disconnects without authenticating. Verify the returned fingerprint out of band
-                            (documentation, a provisioning system, a phone call) before trusting it; this is
-                            trust-on-first-use, not verification.
+                            Connects without authenticating to read the presented host key. Verify the returned fingerprint out of band before trusting it.
                         </span>
                     </div>
                 </div>
@@ -964,45 +919,47 @@
     </div>
 
     <!-- Edit SSH Target Modal -->
-    <div id="edit-ssh-target-modal" class="modal-overlay hidden">
+    <div id="edit-ssh-target-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-ssh-target-modal-title">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h3>Edit SSH Target</h3>
+                <h3 id="edit-ssh-target-modal-title">Edit SSH Target</h3>
                 <button type="button" id="edit-ssh-target-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
             <form id="form-edit-ssh-target">
                 <input type="hidden" id="edit-ssh-target-id">
-                <div class="form-group">
-                    <label for="edit-ssh-target-name">Name <span>*</span></label>
-                    <input type="text" id="edit-ssh-target-name" required class="input-field">
-                </div>
-                <div class="form-group">
-                    <label for="edit-ssh-target-credential-id">Credential <span>*</span></label>
-                    <select id="edit-ssh-target-credential-id" class="input-field select-field" required>
-                        <option value="">-- Select Credential --</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label for="edit-ssh-target-host">Host <span>*</span></label>
-                    <input type="text" id="edit-ssh-target-host" required class="input-field">
-                </div>
-                <div class="form-group">
-                    <label for="edit-ssh-target-port">Port</label>
-                    <input type="number" id="edit-ssh-target-port" min="1" max="65535" class="input-field">
-                </div>
-                <div class="form-group">
-                    <label for="edit-ssh-target-username">Username <span>*</span></label>
-                    <input type="text" id="edit-ssh-target-username" required class="input-field">
-                </div>
-                <div class="form-group">
-                    <label for="edit-ssh-target-fingerprint">Host Key Fingerprint</label>
-                    <div class="flex gap-2">
-                        <input type="text" id="edit-ssh-target-fingerprint" class="input-field font-mono" placeholder="SHA256:... (blank = unpinned)" autocomplete="off" spellcheck="false">
-                        <button type="button" id="edit-ssh-target-fetch-fingerprint-btn" class="btn btn-secondary">Fetch Fingerprint</button>
+                <div class="form-grid">
+                    <div class="form-group">
+                        <label for="edit-ssh-target-name">Name <span>*</span></label>
+                        <input type="text" id="edit-ssh-target-name" required class="input-field">
                     </div>
-                    <span class="text-muted text-sm">Clear this field to unpin the target. Fetching uses the Host/Port above; verify the result out of band before saving.</span>
+                    <div class="form-group">
+                        <label for="edit-ssh-target-credential-id">Credential <span>*</span></label>
+                        <select id="edit-ssh-target-credential-id" class="input-field select-field" required>
+                            <option value="">-- Select Credential --</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-ssh-target-host">Host <span>*</span></label>
+                        <input type="text" id="edit-ssh-target-host" required class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-ssh-target-port">Port</label>
+                        <input type="number" id="edit-ssh-target-port" min="1" max="65535" class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-ssh-target-username">Username <span>*</span></label>
+                        <input type="text" id="edit-ssh-target-username" required class="input-field">
+                    </div>
+                    <div class="form-group col-span-2">
+                        <label for="edit-ssh-target-fingerprint">Host Key Fingerprint</label>
+                        <div class="flex gap-2">
+                            <input type="text" id="edit-ssh-target-fingerprint" class="input-field font-mono" placeholder="SHA256:... (blank = unpinned)" autocomplete="off" spellcheck="false">
+                            <button type="button" id="edit-ssh-target-fetch-fingerprint-btn" class="btn btn-secondary">Fetch Fingerprint</button>
+                        </div>
+                        <span class="text-muted text-sm">Clear this field to unpin the target. Verify fetched fingerprints out of band before saving.</span>
+                    </div>
                 </div>
-                <div class="form-actions">
+                <div class="form-actions mt-4">
                     <button type="button" id="edit-ssh-target-cancel" class="btn btn-cancel">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Changes</button>
                 </div>
@@ -1013,7 +970,7 @@
     <!-- SSH Target Permissions Modal -->
     <div id="target-permissions-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="target-permissions-modal-title">
         <div class="modal-card modal-card-wide card">
-            <div class="flex items-center justify-between mb-2">
+            <div class="modal-header">
                 <h3 id="target-permissions-modal-title">SSH Target Permissions</h3>
                 <button type="button" id="target-permissions-modal-close" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
@@ -1074,7 +1031,7 @@
                     </div>
                     <div class="form-group col-span-2">
                         <label for="apikey-bound-ips">Bound IPs (CIDR, IP, or hostname) <span>*</span></label>
-                        <input type="text" id="apikey-bound-ips" placeholder="e.g. 127.0.0.1/32, 10.0.0.0/8" required class="input-field">
+                        <input type="text" id="apikey-bound-ips" placeholder="e.g. 127.0.0.1/32, 192.0.2.0/24" required class="input-field">
                     </div>
                     <div class="form-group col-span-2">
                         <label class="checkbox-container">
@@ -1083,8 +1040,7 @@
                             Generate a signing secret (HMAC)
                         </label>
                         <span class="text-muted text-sm">
-                            Uncheck for a plain <strong>Standard API Key</strong>: authenticates with the
-                            <code>X-API-Key</code> header alone, no signature ever required or possible.
+                            Uncheck for a bearer-only key (<code>X-API-Key</code> header alone).
                         </span>
                     </div>
                     <div class="form-group col-span-2" id="apikey-canonical-template-group">
@@ -1097,7 +1053,7 @@
                 </div>
 
                 <div class="form-group mt-3" id="apikey-scopes-container">
-                    <label>Global Rights</label>
+                    <span class="output-label">Global Rights</span>
                     <div class="permissions-grid" id="apikey-master-only-scopes">
                         <label class="checkbox-container">
                             <input type="checkbox" id="apikey-can-manage-keys">
@@ -1130,7 +1086,26 @@
         </div>
     </div>
 
-    <!-- One-time credential reveal (used after key creation and rotation) -->
+    <!-- Key Deletion §6 Ownership Resolution Modal -->
+    <div id="key-resolution-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="key-resolution-modal-title">
+        <div class="modal-card modal-card-form card">
+            <div class="modal-header">
+                <h3 id="key-resolution-modal-title">Resolve Owned Resources Before Deleting Key</h3>
+                <button type="button" id="key-resolution-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
+            <p id="key-resolution-summary" class="subtitle"></p>
+            <div id="key-resolution-subtree" class="hook-meta text-sm"></div>
+            <form id="form-key-resolution" class="admin-form">
+                <div id="key-resolution-list" class="resolution-list"></div>
+                <div class="form-actions mt-4">
+                    <button type="button" id="key-resolution-cancel" class="btn btn-cancel">Cancel</button>
+                    <button type="submit" id="key-resolution-submit" class="btn btn-danger">Apply Resolutions &amp; Delete Key</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- One-time credential reveal -->
     <div id="secret-reveal-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="secret-reveal-title">
         <div class="modal-card card">
             <h3 id="secret-reveal-title">API Key Created</h3>
@@ -1141,15 +1116,13 @@
         </div>
     </div>
 
-    <!--
-      Run Hook modal: the execution launcher, opened from a hook row's "Run" action. Replaces the
-      "Run a Hook" panel that used to sit permanently beside the Hooks list — the table already
-      offers the same search/filter this panel's own hook picker duplicated, so launching from the
-      row it's already on removes the redundant second way to find a hook.
-    -->
-    <div id="run-hook-modal" class="modal-overlay hidden">
+    <!-- Run Hook modal -->
+    <div id="run-hook-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="run-hook-modal-title">
         <div class="modal-card modal-card-wide card">
-            <h3 id="run-hook-modal-title">Run Hook</h3>
+            <div class="modal-header">
+                <h3 id="run-hook-modal-title">Run Hook</h3>
+                <button type="button" id="run-hook-modal-close-x" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
             <input type="hidden" id="run-hook-modal-hook-id">
             <div id="run-hook-modal-meta" class="hook-meta"></div>
             <div id="run-hook-modal-params" class="param-fields mt-2"></div>
@@ -1157,8 +1130,8 @@
             <div class="form-group mt-2">
                 <label for="run-hook-modal-payload">Payload (JSON) <span>*</span></label>
                 <textarea id="run-hook-modal-payload" class="input-field font-mono" rows="8" spellcheck="false"></textarea>
-                <span class="text-muted text-sm">Auto-filled from the hook's sample payload. Edit freely before running — declared parameters are resolved from matching top-level keys.</span>
-                <div id="run-hook-modal-payload-error" class="message error hidden mt-2"></div>
+                <span class="text-muted text-sm">Auto-filled from the hook's sample payload. Edit freely before running.</span>
+                <div id="run-hook-modal-payload-error" class="message error hidden mt-2" role="alert" aria-live="polite"></div>
             </div>
 
             <div id="run-hook-modal-result" class="hidden mt-4"></div>
@@ -1171,18 +1144,7 @@
         </div>
     </div>
 
-
-    <!--
-      Custom Confirmation Modal (replaces native window.confirm()).
-
-      `role="alertdialog"` rather than `dialog`: this interrupts to confirm a consequence, which is
-      what tells a screen reader to announce it immediately rather than waiting to be visited.
-      `aria-labelledby`/`aria-describedby` point at the title and message so the announcement is the
-      question being asked, not the word "dialog".
-
-      Cancel is first in the DOM so it is the first thing tab order reaches, and — for destructive
-      actions — the button `app.js` focuses on open. See `showConfirmModal`.
-    -->
+    <!-- Custom Confirmation Modal -->
     <div id="confirm-modal" class="modal-overlay hidden" role="alertdialog" aria-modal="true"
          aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message">
         <div class="modal-card card">
@@ -1195,17 +1157,10 @@
         </div>
     </div>
 
-    <!--
-      Shared backdrop for every side drawer (auth-mode help, key lineage) — only one drawer is ever
-      open at a time, so one backdrop element closes whichever it is on outside click, mirroring the
-      confirm modal's own dismiss pattern.
-    -->
+    <!-- Shared drawer backdrop -->
     <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
 
-    <!--
-      Auth-mode help drawer: a slide-out panel from the right, opened by the "?" button next to
-      either hook form's Auth Mode field (create and edit share this one instance).
-    -->
+    <!-- Auth-mode help drawer -->
     <aside id="auth-help-drawer" class="side-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="auth-help-title">
         <div class="side-drawer-header">
             <h3 id="auth-help-title">How Hook Authentication Works</h3>
@@ -1215,19 +1170,10 @@
             <section class="help-section">
                 <h4>1. An API key is always the primary authority</h4>
                 <p>
-                    Any request that carries a valid <code>X-API-Key</code> naming a key with
-                    <code>can_execute=true</code> on the target hook may run it —
-                    <strong>regardless of that hook's own Auth Mode setting below</strong>. A hook's
-                    Auth Mode only ever adds a way in for a caller presenting <em>no</em> API key at
-                    all; it never removes, narrows, or overrides the always-available keyed path.
-                </p>
-                <p>
-                    Whether that keyed request must <em>also</em> carry an HMAC signature
-                    (<code>X-Timestamp</code> + <code>X-Signature-256</code>) depends on the
-                    <strong>key</strong>, not the hook: a key with <code>can_manage_keys</code> must
-                    always sign, and every deployment can additionally require it of every key via
-                    <code>REQUIRE_SIGNED_REQUESTS</code>. Otherwise, an unsigned bearer request — the
-                    header alone — is enough.
+                    Any request carrying a valid <code>X-API-Key</code> with <code>can_execute=true</code>
+                    on the target hook may run it regardless of the hook's Auth Mode setting. A key with
+                    <code>can_manage_keys</code> must always sign with <code>X-Timestamp</code> +
+                    <code>X-Signature-256</code> (or all keys when <code>REQUIRE_SIGNED_REQUESTS=true</code>).
                 </p>
             </section>
 
@@ -1236,53 +1182,30 @@
                 <dl class="help-mode-list">
                     <dt><span class="badge badge-scope">Standard API Key Required</span> <code>CANONICAL_V1</code> / <code>API_KEY_ONLY</code></dt>
                     <dd>
-                        The default. A caller with no <code>X-API-Key</code> is refused outright —
-                        this hook is reachable only through a real, permitted key, signed or not per
-                        the rule above. The two backend values differ only in what they document
-                        about a <em>keyed</em> caller's intent (whether it is expected to also sign a
-                        custom template); a keyless caller cannot tell them apart.
+                        Default. Keyless requests are refused (401). The hook is reachable only through a permitted API key.
                     </dd>
                     <dt><span class="badge badge-timeout">External Webhook HMAC Signature</span> <code>HMAC_ONLY</code></dt>
                     <dd>
-                        For third-party senders (GitHub, Forgejo, GitLab, …) whose signature format
-                        cannot be changed. A keyless request is accepted if it carries a valid
-                        HMAC-SHA256 signature over the <strong>raw request body alone</strong>, computed
-                        with this hook's own secret — no API key, no timestamp, and therefore
-                        <strong>no anti-replay protection</strong>: a captured request stays valid
-                        forever. A caller presenting a real API key still bypasses this entirely (see
-                        §1) — that key's own rules govern instead.
+                        For third-party webhook senders (GitHub, Forgejo, GitLab). Accepts a valid HMAC-SHA256
+                        signature over the raw body using the hook's own secret (no timestamp or anti-replay protection).
                     </dd>
                     <dt><span class="badge badge-success">Public / No Auth Required</span> <code>NONE</code></dt>
                     <dd>
-                        A keyless, completely unauthenticated request is accepted outright — but only
-                        when this deployment's <code>REQUIRE_SIGNED_REQUESTS</code> is <code>false</code>.
-                        A deployment that has opted into mandatory signing everywhere else refuses this
-                        shape of request too, rather than leaving one open door.
+                        Accepts keyless unauthenticated requests when <code>REQUIRE_SIGNED_REQUESTS</code> is <code>false</code>.
                     </dd>
                 </dl>
             </section>
 
             <section class="help-section">
                 <h4>3. External webhook header formats</h4>
-                <p>An <code>HMAC_ONLY</code> hook checks a header you configure — defaults shown:</p>
+                <p><code>HMAC_ONLY</code> checks the configured header and prefix:</p>
                 <pre class="font-mono text-sm help-code-block">X-Signature-256: sha256=&lt;hex-encoded HMAC-SHA256 of the raw body&gt;</pre>
-                <p>GitHub/Forgejo-style senders use a different header name by convention — set the
-                    <strong>Signature Header</strong> and <strong>Signature Prefix</strong> fields to
-                    match what the sender actually transmits, for example:</p>
                 <pre class="font-mono text-sm help-code-block">X-Hub-Signature-256: sha256=&lt;hex-encoded HMAC-SHA256 of the raw body&gt;</pre>
-                <p class="text-muted text-sm">
-                    The algorithm is always SHA-256; only the header name and the string prepended to
-                    the hex digest are configurable per hook.
-                </p>
             </section>
         </div>
     </aside>
 
-    <!--
-      Key lineage drawer: opened from a key row's "Lineage" button. Replaces the previous crowded
-      inline "Lineage" table column with a proper hierarchical view — ancestors, the key itself, and
-      its direct children.
-    -->
+    <!-- Key lineage drawer -->
     <aside id="key-lineage-drawer" class="side-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="key-lineage-title">
         <div class="side-drawer-header">
             <h3 id="key-lineage-title">Lineage</h3>
@@ -1290,15 +1213,14 @@
         </div>
         <div class="side-drawer-body">
             <p class="text-muted text-sm">
-                Lineage records who created a key, for cascading deletion and visibility only
-                (<code>RBAC_MODEL.md</code> R3) — it confers no rights. A daughter of the Master key
-                is an ordinary daughter key with no elevated standing.
+                Lineage records who created a key for cascading deletion and visibility only
+                (<code>RBAC_MODEL.md</code> R3) — it confers no rights.
             </p>
             <div id="key-lineage-body"></div>
         </div>
     </aside>
 
-    <div id="toast-container" class="toast-container"></div>
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="app.js"></script>
 </body>
 </html>

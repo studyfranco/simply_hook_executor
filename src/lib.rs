@@ -128,6 +128,9 @@ pub fn create_app(state: AppState) -> Router {
         // an authenticated one, so the limit cannot be sidestepped by aiming at a route that never
         // reaches the auth middleware.
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(axum::middleware::from_fn(
+            middleware::security_headers_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

@@ -1739,6 +1739,102 @@ async fn s6_the_cascade_is_recursive_and_gated_on_a_total_resolution_map() {
     assert!(!survivor.is_deleted, "§6: reassignment is not deletion");
 }
 
+/// **§4 & §6** — a non-master `can_manage_keys` caller must not reassign an owned resource to a
+/// key outside its `KeyVisibility::Full` scope, and an out-of-scope existing UUID must be
+/// indistinguishable from a nonexistent UUID (no existence oracle).
+#[tokio::test]
+async fn s6_non_master_cannot_reassign_outside_visibility_or_probe_existence() {
+    let db = setup_test_db().await;
+    let app = create_app(test_state(&db));
+    let mut clock = signing_clock();
+    let scripts = ScriptDir::new();
+    let script = scripts.write_script("s6_vis.sh", "#!/bin/sh\nexit 0\n");
+
+    let manager_scopes = KeyScopes {
+        can_manage_keys: true,
+        max_concurrent_jobs: 10,
+        ..Default::default()
+    };
+    let manager = insert_key_full(&db, "s6-vis-manager", "", manager_scopes).await;
+    let manager_id = manager.id;
+    let (daughter_id, _daughter_key) =
+        insert_key(&db, "s6-vis-daughter", "", KeyScopes::plain()).await;
+    set_parent(&db, daughter_id, manager_id).await;
+    let hook_id = insert_hook_owned_by(&db, "s6_vis_hook", &script, daughter_id).await;
+
+    // An unrelated key completely outside the manager's subtree.
+    let (outsider_id, _outsider_key) =
+        insert_key(&db, "s6-vis-outsider", "", KeyScopes::plain()).await;
+    let nonexistent_id = Uuid::new_v4();
+
+    let outsider_resp = signed_send(
+        &app,
+        &mut clock,
+        "DELETE",
+        &format!("/api/keys/{daughter_id}"),
+        &manager,
+        Some(json!({ "resolutions": { hook_id.to_string(): { "action": "reassign", "to": outsider_id.to_string() } } })),
+    )
+    .await;
+    let nonexistent_resp = signed_send(
+        &app,
+        &mut clock,
+        "DELETE",
+        &format!("/api/keys/{daughter_id}"),
+        &manager,
+        Some(json!({ "resolutions": { hook_id.to_string(): { "action": "reassign", "to": nonexistent_id.to_string() } } })),
+    )
+    .await;
+
+    assert_eq!(outsider_resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(nonexistent_resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        outsider_resp
+            .json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|msg| msg.replace(&outsider_id.to_string(), "<target>")),
+        nonexistent_resp
+            .json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|msg| msg.replace(&nonexistent_id.to_string(), "<target>")),
+        "§4 violated: out-of-scope target error must match nonexistent target error"
+    );
+
+    // Neither the daughter key nor the hook was touched.
+    assert!(
+        ApiKey::find_by_id(daughter_id)
+            .one(&db)
+            .await
+            .expect("query")
+            .is_some()
+    );
+    let hook = fetch_hook_row(&db, hook_id)
+        .await
+        .expect("hook still exists");
+    assert_eq!(hook.owner_key_id, Some(daughter_id));
+
+    // Reassigning inside the manager's own full-visibility scope succeeds.
+    let ok_resp = signed_send(
+        &app,
+        &mut clock,
+        "DELETE",
+        &format!("/api/keys/{daughter_id}"),
+        &manager,
+        Some(json!({ "resolutions": { hook_id.to_string(): { "action": "reassign", "to": manager_id.to_string() } } })),
+    )
+    .await;
+    assert_eq!(
+        ok_resp.status,
+        StatusCode::NO_CONTENT,
+        "reassigning to caller itself must succeed: {}",
+        ok_resp.raw
+    );
+    let reassigned = fetch_hook_row(&db, hook_id).await.expect("hook survives");
+    assert_eq!(reassigned.owner_key_id, Some(manager_id));
+}
+
 // ═════════════════════════════════════════════════════════════
 // §7 — Database constraints & indexing
 // ═════════════════════════════════════════════════════════════
