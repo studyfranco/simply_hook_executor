@@ -98,7 +98,9 @@ jobs:
           umask 077
           CURL_CFG="$(mktemp)"
           trap 'rm -f -- "$CURL_CFG"' EXIT INT TERM HUP
-          chmod 0600 "$CURL_CFG"
+          LINK_BODY="$(mktemp)"
+          trap 'rm -f -- "$CURL_CFG" "$LINK_BODY"' EXIT INT TERM HUP
+          chmod 0600 "$CURL_CFG" "$LINK_BODY"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
 
           CURL_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff)
@@ -117,9 +119,24 @@ jobs:
           curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
             --upload-file dist/commit.txt "${PKG_BASE}/commit.txt"
 
-          link_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o /dev/null -w '%{http_code}' \
+          link_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o "$LINK_BODY" -w '%{http_code}' \
             -X POST "${PKG_API}/-/link/${REPO_NAME}")"
           case "$link_status" in
             200|201|204|409) echo "POST link -> HTTP $link_status" ;;
-            *) echo "Unexpected HTTP status on POST link: $link_status" >&2; exit 1 ;;
+            400)
+              if grep -qi 'already linked' "$LINK_BODY"; then
+                echo "POST link -> HTTP 400 (already linked)"
+              else
+                echo "Unexpected HTTP status on POST link: 400" >&2
+                head -c 512 "$LINK_BODY" >&2
+                echo >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unexpected HTTP status on POST link: $link_status" >&2
+              head -c 512 "$LINK_BODY" >&2
+              echo >&2
+              exit 1
+              ;;
           esac
