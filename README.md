@@ -247,7 +247,14 @@ with `curl` (see below).
 ### Configuration
 
 All configuration is via environment variables (a `.env` file in the working directory is loaded
-automatically if present):
+automatically if present). Secret-bearing variables (`INITIAL_MASTER_KEY`, `DATABASE_URL`,
+`SIGNING_SECRET_KEY`, and `VAULT_ENCRYPTION_KEY`) are resolved in strict precedence order:
+`<VAR>_FILE` > `/run/secrets/<var_lowercase>` > `<VAR>`, with no fallback on error. When
+`<VAR>_FILE` is set or `/run/secrets/<var_lowercase>` exists (any open error other than
+`NotFound`), loading opens the file with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix and fails
+closed on symlinks, FIFOs/non-regular entries, missing, unreadable, empty-after-trim,
+invalid-UTF-8, or oversized (`> 64 KiB`) entries without echoing the raw filesystem path in error
+diagnostics:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |

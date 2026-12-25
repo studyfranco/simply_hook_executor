@@ -301,7 +301,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     // Fatal when the variable is set and malformed; absence is the documented zero-config path and
     // is not an error. See [`config::validate_initial_master_key`] for why those two differ.
-    let initial_key_raw = config::get_secret_or_env("INITIAL_MASTER_KEY");
+    let initial_key_raw = match config::get_secret_or_env("INITIAL_MASTER_KEY") {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    };
     let initial_master_key = match config::validate_initial_master_key(initial_key_raw.as_deref()) {
         Ok(key) => key,
         Err(e) => {
@@ -318,8 +324,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Runtime configuration loaded."
     );
 
-    let db_url = config::get_secret_or_env("DATABASE_URL")
-        .unwrap_or_else(|| "sqlite://simply_hook_executor.db?mode=rwc".to_owned());
+    let db_url = match config::get_secret_or_env("DATABASE_URL") {
+        Ok(Some(url)) => url,
+        Ok(None) => "sqlite://simply_hook_executor.db?mode=rwc".to_owned(),
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Built before touching the database so a malformed or unreadable SIGNING_SECRET_KEY /
+    // VAULT_ENCRYPTION_KEY (or `_FILE` / `/run/secrets/` mount) stops startup before migrations.
+    let cipher = match crypto::SecretCipher::from_env() {
+        Ok(cipher) => cipher,
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    };
 
     // `db::migrate_and_connect` runs migrations to completion on their own, throwaway,
     // single-connection pool — closed before the application pool below is even constructed — then
@@ -332,10 +354,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Preparing database (migrations, then the application pool)...");
     let db: DatabaseConnection = db::migrate_and_connect(&db_url, &config).await?;
 
-    // Built before the bootstrap key is minted, since that key's signing secret is sealed with it.
-    // A malformed SIGNING_SECRET_KEY stops startup here rather than silently degrading to writing
-    // signing secrets in the clear.
-    let cipher = crypto::SecretCipher::from_env()?;
     if cipher.is_encrypting() {
         tracing::info!("Signing secrets are encrypted at rest (SIGNING_SECRET_KEY is configured).");
     } else {

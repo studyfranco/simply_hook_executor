@@ -161,10 +161,14 @@ class UiBlackboxTests(unittest.TestCase):
                     const badge = document.getElementById('current-key-tier');
                     const modal = document.querySelector('#create-key-modal .modal-card');
                     const container = document.getElementById('dashboard-container');
+                    const hookMeta = document.querySelector('.hook-meta');
+                    const hookMetaStyle = hookMeta ? getComputedStyle(hookMeta) : null;
                     return {
                         masterPill: !!badge && badge.classList.contains('identity-pill-master'),
                         modalBg: modal ? getComputedStyle(modal).backgroundColor : '',
                         modalBorder: modal ? getComputedStyle(modal).borderTopColor : '',
+                        hookMetaOverflowWrap: hookMetaStyle ? hookMetaStyle.overflowWrap : '',
+                        hookMetaWordBreak: hookMetaStyle ? hookMetaStyle.wordBreak : '',
                         containerWidth: container ? container.getBoundingClientRect().width : 0,
                         scrollW: document.documentElement.scrollWidth,
                         innerW: window.innerWidth,
@@ -174,6 +178,8 @@ class UiBlackboxTests(unittest.TestCase):
             self.assertTrue(desktop["masterPill"], desktop)
             self.assertEqual(desktop["modalBg"], "rgb(56, 62, 69)")
             self.assertEqual(desktop["modalBorder"], "rgb(86, 91, 99)")
+            self.assertEqual(desktop["hookMetaOverflowWrap"], "anywhere")
+            self.assertNotEqual(desktop["hookMetaWordBreak"], "break-all")
             self.assertGreater(desktop["containerWidth"], 1200)
             self.assertLessEqual(desktop["scrollW"], desktop["innerW"])
 

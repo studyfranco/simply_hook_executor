@@ -78,9 +78,13 @@ oxc_span = "=0.158.0"
 
 regex = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Open secret files with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC without unsafe code.
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 # Test fixture for the real session boundary without the util-linux setsid executable.
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [patch.crates-io]
 # Keep the audited lockfile free of unused optional and alternate-target dependencies.

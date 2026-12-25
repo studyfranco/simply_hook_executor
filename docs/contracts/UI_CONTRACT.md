@@ -10,6 +10,8 @@ Implements `REQ-014` and `REQ-015` from [../specs/FEATURES.md](../specs/FEATURES
   - `@keyframes fadeIn`, `.container`, and `.container.hidden` animate/transition `opacity` **only** (`from { opacity: 0; } to { opacity: 1; }`) with **zero `transform`** (no `transform` property on `.container` or `.container.hidden`), preventing `position: fixed` `.modal-overlay` descendants from being trapped inside `.container` and keeping modal centering/card geometry stable.
 - **Wide responsive dashboard (`REQ-015`):**
   - `.container` uses `max-width: min(2400px, 96vw)` so desktop viewports breathe while keeping mobile viewports (`390x844`) free of horizontal overflow (`document.documentElement.scrollWidth <= window.innerWidth`).
+- **Hook metadata wrapping (`REQ-015`):**
+  - `.hook-meta` wraps long paths and identifiers with `overflow-wrap: anywhere` and MUST NOT use `word-break: break-all` (preventing mid-word fragmentation on normal prose).
 - **Header Identity Pill (`#current-key-tier`, `REQ-014`):**
   - Rendered as `<span id="current-key-tier" class="identity-pill">` plus `.identity-pill-master` (Master), `.identity-pill-parent` (Parent with `can_manage_keys`), or `.identity-pill-daughter` (Daughter).
   - Contains `.identity-pill-dot`, uppercase role label (`MASTER` / `PARENT` / `DAUGHTER`), and `.identity-pill-name` (`key.name`), built strictly via DOM APIs (`createElement` / `textContent` / `replaceChildren`), never `innerHTML`.
@@ -41,5 +43,5 @@ All existing IDs, classes, and `[data-*]` selectors below MUST be preserved:
 
 - Run headless Chromium against desktop (`1440x900`) and mobile (`390x844`) viewports:
   1. Verify login validation (`#login-error`), invalid-auth toast (`#toast-container .toast.toast-error`), Daughter vs Master tab visibility, and `.identity-pill` DOM rendering.
-  2. Inspect computed styles on `.login-card`, `.modal-card`, `@keyframes fadeIn`, `.container`, and `.container.hidden`: confirm `#383e45` (`rgb(56, 62, 69)`) / `#565b63` (`rgb(86, 91, 99)`), `max-width: min(2400px, 96vw)`, and opacity-only transitions with zero `transform`.
+  2. Inspect computed styles on `.login-card`, `.modal-card`, `@keyframes fadeIn`, `.container`, `.container.hidden`, and `.hook-meta`: confirm `#383e45` (`rgb(56, 62, 69)`) / `#565b63` (`rgb(86, 91, 99)`), `max-width: min(2400px, 96vw)`, opacity-only transitions with zero `transform`, and `.hook-meta` `overflow-wrap: anywhere` without `word-break: break-all`.
   3. Assert non-empty `aria-label` attributes on all 7 filter controls (`#hooks-name-filter`, `#exec-hook-filter`, `#exec-key-filter`, `#exec-status-filter`, `#audit-action-filter`, `#audit-ip-filter`, `#audit-key-filter`), `document.documentElement.scrollWidth <= window.innerWidth`, and `0` console/page/network errors.

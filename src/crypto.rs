@@ -324,6 +324,9 @@ pub enum CryptoError {
          key the secret was written with"
     )]
     DecryptionFailed,
+    /// A configured `<VAR>_FILE` or mounted `/run/secrets/` entry failed to load.
+    #[error("{0}")]
+    SecretFile(#[from] crate::config::SecretLoadError),
     /// The cipher itself failed.
     #[error("Encryption failed")]
     EncryptionFailed,
@@ -360,8 +363,8 @@ impl SecretCipher {
     /// # Errors
     /// Returns an error if a configured environment variable has an invalid value.
     pub fn from_env() -> Result<Self, CryptoError> {
-        let primary = crate::config::get_secret_or_env(KEY_ENV_VAR);
-        let alias = crate::config::get_secret_or_env(KEY_ENV_VAR_ALIAS);
+        let primary = crate::config::get_secret_or_env(KEY_ENV_VAR)?;
+        let alias = crate::config::get_secret_or_env(KEY_ENV_VAR_ALIAS)?;
         Self::from_env_inputs(primary.as_deref(), alias.as_deref())
     }
 
