@@ -1,14 +1,20 @@
 #!/usr/bin/env node
-// Dispatch Forgejo workflow(s) once all peer Layer checks/runs are success.
+// Dispatch Forgejo workflow(s) once all expected peer Layer checks/runs are success.
+import { execFileSync } from 'node:child_process';
+
 const {
   GITHUB_SERVER_URL,
   GITHUB_REPOSITORY,
   HEAD_SHA,
   GITHUB_SHA,
+  EVENT_BEFORE = '',
   API_TOKEN,
   REG_TOKEN,
   WAIT_CONTEXTS = '',
   WAIT_RUN_TITLES = '',
+  SELF_CONTEXT = '',
+  AUTO_FILTER_PEERS = '0',
+  FORCE_ALL = '0',
   DISPATCH_WORKFLOWS = '',
   DISPATCH_TARGET_CONTEXTS = '',
   DISPATCH_TARGET_RUN_TITLES = '',
@@ -16,12 +22,49 @@ const {
 } = process.env;
 
 const sha = (HEAD_SHA || GITHUB_SHA || '').trim();
-const waitCtxs = WAIT_CONTEXTS.split(',').map((s) => s.trim()).filter(Boolean);
+const beforeSha = EVENT_BEFORE.trim();
+const staticWaitCtxs = WAIT_CONTEXTS.split(',').map((s) => s.trim()).filter(Boolean);
 const waitTitles = WAIT_RUN_TITLES.split(',').map((s) => s.trim()).filter(Boolean);
 const targets = DISPATCH_WORKFLOWS.split(',').map((s) => s.trim()).filter(Boolean);
 const targetCtxs = DISPATCH_TARGET_CONTEXTS.split(',').map((s) => s.trim());
 const targetTitles = DISPATCH_TARGET_RUN_TITLES.split(',').map((s) => s.trim());
 const tokens = [API_TOKEN, REG_TOKEN].filter(Boolean);
+const autoFilter = AUTO_FILTER_PEERS === '1' || AUTO_FILTER_PEERS === 'true';
+const forceAll = FORCE_ALL === '1' || FORCE_ALL === 'true';
+
+const FMT_AUDIT_PATTERNS = [
+  /^src\//,
+  /^tests\//,
+  /^Cargo\.toml$/,
+  /^Cargo\.lock$/,
+  /^\.cargo\//,
+  /^\.forgejo\/workflows\//,
+  /^\.github\/workflows\//,
+  /^scripts\//,
+  /^Dockerfile/,
+];
+const RUST_PATTERNS = [
+  ...FMT_AUDIT_PATTERNS,
+  /^static\//,
+];
+const WEB_PATTERNS = [
+  /^static\//,
+  /^public\//,
+  /^frontend\//,
+  /\.html$/,
+  /\.css$/,
+  /\.js$/,
+  /^tests_blackbox\//,
+  /^\.forgejo\/workflows\//,
+  /^\.github\/workflows\//,
+];
+
+const RUST_CONTEXT = 'CI Rust / rust (push)';
+const FMT_AUDIT_CONTEXTS = [
+  'CI Fmt / fmt (push)',
+  'CI Audit / audit (push)',
+];
+const WEB_CONTEXT = 'CI Web / web (push)';
 
 if (!GITHUB_SERVER_URL || !GITHUB_REPOSITORY || !sha || targets.length === 0) {
   console.error('Missing required env vars for ci-dispatch.mjs');
@@ -78,6 +121,11 @@ for (const file of targets) {
 const ACTIVE_OR_DONE = new Set([
   'waiting', 'pending', 'queued', 'running', 'in_progress', 'success', 'blocked',
 ]);
+const ZERO_SHA = '0'.repeat(40);
+
+function matchesAny(file, patterns) {
+  return patterns.some((re) => re.test(file));
+}
 
 async function fetchJsonWithFallback(url) {
   let lastErr;
@@ -97,6 +145,75 @@ async function fetchJsonWithFallback(url) {
     }
   }
   throw lastErr || new Error(`Failed GET ${url}`);
+}
+
+async function detectChangedFiles() {
+  if (/^[0-9a-f]{40}$/i.test(beforeSha) && beforeSha !== ZERO_SHA) {
+    try {
+      const compareUrl = `${serverOrigin}/api/v1/repos/${GITHUB_REPOSITORY}/compare/${beforeSha}...${sha}`;
+      const body = await fetchJsonWithFallback(compareUrl);
+      if (Array.isArray(body?.files)) {
+        return body.files
+          .map((f) => (typeof f?.filename === 'string' ? f.filename : ''))
+          .filter(Boolean);
+      }
+    } catch (err) {
+      console.warn(`Compare API unavailable (${err.message}); falling back to local git diff.`);
+    }
+    try {
+      const out = execFileSync(
+        'git',
+        ['-c', 'core.quotepath=false', 'diff', '--name-only', `${beforeSha}..${sha}`],
+        { encoding: 'utf8' },
+      );
+      return out.split('\n').map((s) => s.trim()).filter(Boolean);
+    } catch {
+      // Do not fall back to diff-tree on multi-commit pushes; fail safe to all peers.
+      return null;
+    }
+  }
+  try {
+    const out = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-m', sha],
+      { encoding: 'utf8' },
+    );
+    return out.split('\n').map((s) => s.trim()).filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveExpectedPeers() {
+  if (forceAll) {
+    console.log('FORCE_ALL enabled (manual workflow_dispatch); dispatching Layer 2 directly.');
+    return { waitCtxs: [], shouldDispatch: true };
+  }
+  if (!autoFilter) {
+    return { waitCtxs: staticWaitCtxs, shouldDispatch: true };
+  }
+  const files = await detectChangedFiles();
+  if (!files || files.length === 0) {
+    console.log('Could not determine changed files; failing safe to all configured peers.');
+    return { waitCtxs: staticWaitCtxs, shouldDispatch: true };
+  }
+  const needsRust = files.some((f) => matchesAny(f, RUST_PATTERNS));
+  const needsFmtAudit = files.some((f) => matchesAny(f, FMT_AUDIT_PATTERNS));
+  const needsWeb = files.some((f) => matchesAny(f, WEB_PATTERNS));
+  console.log(
+    `Changed files (${files.length}): needsRust=${needsRust}, needsFmtAudit=${needsFmtAudit}, needsWeb=${needsWeb}`,
+  );
+  if (!needsRust) {
+    console.log('No Rust/static/CI/script/Dockerfile changes; skipping Layer 2 CI E2E dispatch (no new release binary).');
+    return { waitCtxs: [], shouldDispatch: false };
+  }
+  const expected = [
+    RUST_CONTEXT,
+    ...(needsFmtAudit ? FMT_AUDIT_CONTEXTS : []),
+    ...(needsWeb ? [WEB_CONTEXT] : []),
+  ];
+  const waitCtxs = expected.filter((ctx) => ctx !== SELF_CONTEXT);
+  return { waitCtxs, shouldDispatch: true };
 }
 
 async function fetchRunsByTitle(targetSha, neededTitles) {
@@ -154,6 +271,11 @@ async function dispatchOne(file) {
 }
 
 async function main() {
+  const { waitCtxs, shouldDispatch } = await resolveExpectedPeers();
+  if (!shouldDispatch) {
+    return;
+  }
+
   let byCtx = new Map();
   let byTitle = new Map();
 

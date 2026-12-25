@@ -1,5 +1,28 @@
 name: CI Audit
-"on": [push, pull_request]
+"on":
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -28,13 +51,16 @@ jobs:
             printf '%s\n' "$tree_out" >&2
             exit 1
           fi
-          PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py scripts/check_web.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py scripts/check_web.py scripts/check_docs.py
           ./scripts/verify_req_traceability.sh
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          AUTO_FILTER_PEERS: "1"
+          EVENT_BEFORE: ${{ github.event.before }}
+          SELF_CONTEXT: "CI Audit / audit (push)"
           WAIT_CONTEXTS: "CI Rust / rust (push),CI Web / web (push),CI Fmt / fmt (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"

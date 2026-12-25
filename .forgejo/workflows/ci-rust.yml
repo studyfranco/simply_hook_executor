@@ -1,5 +1,30 @@
 name: CI Rust
-"on": [push, pull_request]
+"on":
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'static/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'static/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -40,7 +65,7 @@ jobs:
           '
           cargo build --release --offline --bins
       - name: Publish single-version CI binary for E2E
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
           TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -159,10 +184,14 @@ jobs:
               ;;
           esac
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          AUTO_FILTER_PEERS: "1"
+          FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          SELF_CONTEXT: "CI Rust / rust (push)"
           WAIT_CONTEXTS: "CI Web / web (push),CI Fmt / fmt (push),CI Audit / audit (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"

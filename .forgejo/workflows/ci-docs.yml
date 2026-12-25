@@ -1,0 +1,36 @@
+name: CI Docs
+"on":
+  push:
+    paths:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**/*.svg'
+      - 'scripts/check_docs.py'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+  pull_request:
+    paths:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**/*.svg'
+      - 'scripts/check_docs.py'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: e2e
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Root Markdown, docs links and SVG hygiene checks
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/check_docs.py
