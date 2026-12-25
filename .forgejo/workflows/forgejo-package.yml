@@ -22,7 +22,7 @@ jobs:
       HEAD_SHA: ${{ github.sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -32,8 +32,17 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
-          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          rm -f Cargo.lock && cargo generate-lockfile --quiet
           cargo audit --deny warnings
+          if tree_out="$(cargo tree -i chrono 2>&1)"; then
+            echo "chrono must not appear in dependency graph:" >&2
+            printf '%s\n' "$tree_out" >&2
+            exit 1
+          elif [[ "$tree_out" != *"did not match any packages"* ]]; then
+            echo "Unexpected error from cargo tree -i chrono:" >&2
+            printf '%s\n' "$tree_out" >&2
+            exit 1
+          fi
           cargo fetch
           cargo build --release --offline --bin simply_hook_executor
 
@@ -55,34 +64,61 @@ jobs:
         shell: bash
         env:
           TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          PKG_BASE: https://oshino.tomidejetsu.ovh/api/packages/fallrik/generic/simply_hook_executor/latest
-          PKG_API: https://oshino.tomidejetsu.ovh/api/v1/packages/fallrik/generic/simply_hook_executor
+          REGISTRY_HOST: ${{ vars.REGISTRY_HOST }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
           : "${TOKEN:?Missing REGISTRY_TOKEN}"
           [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
+          [[ "$REPO_OWNER" =~ ^[A-Za-z0-9._-]+$ && "$REPO_OWNER" != "." && "$REPO_OWNER" != ".." ]] || { echo "Invalid repository owner" >&2; exit 1; }
+          [[ "$REPO_NAME" =~ ^[A-Za-z0-9._-]+$ && "$REPO_NAME" != "." && "$REPO_NAME" != ".." ]] || { echo "Invalid repository name" >&2; exit 1; }
+          [[ "$TOKEN" != *[[:cntrl:]]* && "$TOKEN" != *'"'* && "$TOKEN" != *'\'* ]] || { echo "Invalid characters in REGISTRY_TOKEN" >&2; exit 1; }
 
+          RAW_ORIGIN="${REGISTRY_HOST:-$SERVER_URL}"
+          if [[ "$RAW_ORIGIN" == http://* ]]; then
+            echo "Refusing insecure HTTP registry origin" >&2
+            exit 1
+          fi
+          if [[ "$RAW_ORIGIN" != https://* ]]; then
+            RAW_ORIGIN="https://${RAW_ORIGIN}"
+          fi
+          ORIGIN="${RAW_ORIGIN%/}"
+          [[ "$ORIGIN" =~ ^https://[A-Za-z0-9._-]+(:[0-9]{1,5})?$ ]] || { echo "Invalid HTTPS registry origin" >&2; exit 1; }
+          HOSTPORT="${ORIGIN#https://}"
+          if [[ "$HOSTPORT" == *:* ]]; then
+            PORT="${HOSTPORT##*:}"
+            (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "Invalid HTTPS registry port" >&2; exit 1; }
+          fi
+
+          PKG_BASE="${ORIGIN}/api/packages/${REPO_OWNER}/generic/${REPO_NAME}/latest"
+          PKG_API="${ORIGIN}/api/v1/packages/${REPO_OWNER}/generic/${REPO_NAME}"
+
+          umask 077
           CURL_CFG="$(mktemp)"
-          trap 'rm -f -- "$CURL_CFG"' EXIT
-          chmod 600 "$CURL_CFG"
+          trap 'rm -f -- "$CURL_CFG"' EXIT INT TERM HUP
+          chmod 0600 "$CURL_CFG"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
 
-          del_status="$(curl -sS --max-time 60 -K "$CURL_CFG" -o /dev/null -w '%{http_code}' \
+          CURL_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff)
+
+          del_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o /dev/null -w '%{http_code}' \
             -X DELETE "${PKG_API}/latest")"
           case "$del_status" in
             200|204|404) echo "DELETE latest -> HTTP $del_status" ;;
             *) echo "Unexpected HTTP status on DELETE latest: $del_status" >&2; exit 1 ;;
           esac
 
-          curl -fsS --max-time 300 -K "$CURL_CFG" -X PUT \
+          curl "${CURL_OPTS[@]}" -fsS --max-time 300 -K "$CURL_CFG" -X PUT \
             --upload-file dist/simply_hook_executor "${PKG_BASE}/simply_hook_executor"
-          curl -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
+          curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
             --upload-file dist/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
-          curl -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
+          curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
             --upload-file dist/commit.txt "${PKG_BASE}/commit.txt"
 
-          link_status="$(curl -sS --max-time 60 -K "$CURL_CFG" -o /dev/null -w '%{http_code}' \
-            -X POST "${PKG_API}/-/link/simply_hook_executor")"
+          link_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o /dev/null -w '%{http_code}' \
+            -X POST "${PKG_API}/-/link/${REPO_NAME}")"
           case "$link_status" in
             200|201|204|409) echo "POST link -> HTTP $link_status" ;;
             *) echo "Unexpected HTTP status on POST link: $link_status" >&2; exit 1 ;;

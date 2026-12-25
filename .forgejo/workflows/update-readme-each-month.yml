@@ -3,13 +3,20 @@ on:
     - cron: '0 1 15 * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   update-last-update:
     runs-on: common
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up git identity
         run: |
@@ -25,8 +32,24 @@ jobs:
           ' README.md > README.tmp && mv README.tmp README.md
 
       - name: Commit changes if needed
+        env:
+          PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
+          set -euo pipefail
           TODAY=$(date -u +'%Y-%m-%d')
           git add README.md
-          git commit -m "chore: monthly Last Update set to $TODAY"
-          git push
+          if ! git diff --cached --quiet; then
+            : "${PUSH_TOKEN:?Missing GITHUB_TOKEN}"
+            [[ "$SERVER_URL" == https://* ]] || { echo "Refusing non-HTTPS server URL" >&2; exit 1; }
+            ORIGIN="${SERVER_URL%/}"
+            [[ "$ORIGIN" =~ ^https://[A-Za-z0-9._-]+(:[0-9]{1,5})?$ ]] || { echo "Invalid server origin" >&2; exit 1; }
+            git commit -m "chore: monthly Last Update set to $TODAY"
+            AUTH_B64="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${ORIGIN}/.extraheader" \
+            GIT_CONFIG_VALUE_0="Authorization: Basic ${AUTH_B64}" \
+              git push
+          else
+            echo "README.md already up to date for $TODAY."
+          fi

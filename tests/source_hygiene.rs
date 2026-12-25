@@ -1538,21 +1538,232 @@ fn retired_rust_dependencies_are_absent_from_sources() {
     }
 }
 
+fn advisory_suppression_violations(relative: &str, source: &str) -> Vec<String> {
+    let suppression = regex(
+        r#"(?im)--ignore(?:\s*\\\r?\n\s*|\s+|=)["']?(?:RUSTSEC-|\$)|^[ \t]*(?:advisories\.)?["']?ignore["']?\s*(?:=\s*\[|:)|^[ \t]*(?:advisories\.)?unmaintained\s*=\s*["']none["']|^[ \t]*(?:advisories\.)?unsound\s*=\s*["']none["']|^[ \t]*(?:advisories\.)?informational_warnings\s*=\s*\[\s*\]|^[ \t]*(?:yanked\.enabled\s*=\s*false|yanked\s*=\s*\{\s*enabled\s*=\s*false\s*\})|^[ \t]*(?:advisories\.)?severity-threshold\s*="#,
+    );
+    let collapsed = regex(r"\\\r?\n[ \t]*").replace_all(source, " ");
+    let cargo_audit_ignore = regex(r"(?i)\bcargo\s+audit\b[^\n]*--ignore\b");
+
+    let mut violations = Vec::new();
+    for m in suppression.find_iter(source) {
+        violations.push(format!("{relative}: {}", m.as_str().trim()));
+    }
+    for m in cargo_audit_ignore.find_iter(&collapsed) {
+        violations.push(format!("{relative}: {}", m.as_str().trim()));
+    }
+    violations
+}
+
 #[test]
 fn supply_chain_checks_have_no_advisory_suppressions() {
-    let suppression =
-        regex(r#"(?im)--ignore(?:\s|=)+["']?RUSTSEC-|^[ \t]*["']?ignore["']?\s*(?:=\s*\[|:)"#);
     let paths = std::iter::once(PathBuf::from(".cargo/audit.toml"))
-        .chain(files_under(".github/workflows", true))
-        .chain(files_under("scripts", true));
+        .chain(std::iter::once(PathBuf::from("Dockerfile")))
+        .chain(files_under(".github", true))
+        .chain(files_under(".forgejo", true))
+        .chain(files_under(".githooks", true))
+        .chain(files_under("scripts", true))
+        .chain(files_under("tests_blackbox", true));
     for path in paths {
-        let source = read(path.to_str().expect("UTF-8 path"));
+        let rel = path.to_str().expect("UTF-8 path");
+        let source = read(rel);
+        let violations = advisory_suppression_violations(rel, &source);
         assert!(
-            !suppression.is_match(&source),
-            "{} contains an advisory suppression",
-            path.display()
+            violations.is_empty(),
+            "{rel} contains advisory suppressions: {violations:?}"
         );
     }
+}
+
+#[test]
+fn advisory_suppression_check_rejects_toml_and_cli_bypasses() {
+    assert_eq!(
+        advisory_suppression_violations(
+            "audit.toml",
+            "[advisories]\n# clean\ncargo audit --deny warnings\n"
+        ),
+        Vec::<String>::new()
+    );
+    for sample in [
+        "--ignore RUSTSEC-2026-0001",
+        "--ignore \\\n  RUSTSEC-2026-0001",
+        "cargo audit --deny warnings --ignore \"$ID\"",
+        "advisories.ignore = [\"RUSTSEC-2026-0001\"]",
+        "ignore = [\"RUSTSEC-2026-0001\"]",
+        "unmaintained = \"none\"",
+        "unsound = \"none\"",
+        "informational_warnings = []",
+        "yanked = { enabled = false }",
+        "yanked.enabled = false",
+        "severity-threshold = \"high\"",
+    ] {
+        assert!(
+            !advisory_suppression_violations("fixture", sample).is_empty(),
+            "expected advisory suppression violation for: {sample}"
+        );
+    }
+}
+
+fn check_action_ref(raw_value: &str, line_no: usize, violations: &mut Vec<String>) {
+    let sha_pinned_re = regex(r"^[^@\s]+@[0-9a-f]{40}$");
+    let docker_pinned_re = regex(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$");
+    let raw = raw_value.trim();
+
+    if raw.starts_with('|') || raw.starts_with('>') {
+        violations.push(format!("line {line_no}: block scalar uses: {raw}"));
+        return;
+    }
+
+    let action_ref = if let Some(rest) = raw.strip_prefix('\'') {
+        let Some((quoted, after)) = rest.split_once('\'') else {
+            violations.push(format!("line {line_no}: unterminated quote: {raw}"));
+            return;
+        };
+        let trailing = after.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            violations.push(format!("line {line_no}: trailing text after quote: {raw}"));
+            return;
+        }
+        quoted.trim()
+    } else if let Some(rest) = raw.strip_prefix('"') {
+        let Some((quoted, after)) = rest.split_once('"') else {
+            violations.push(format!("line {line_no}: unterminated quote: {raw}"));
+            return;
+        };
+        let trailing = after.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            violations.push(format!("line {line_no}: trailing text after quote: {raw}"));
+            return;
+        }
+        quoted.trim()
+    } else {
+        raw.split_once('#').map_or(raw, |(before, _)| before).trim()
+    };
+
+    if action_ref.starts_with("./") {
+        return;
+    }
+    let valid = if action_ref.starts_with("docker://") {
+        docker_pinned_re.is_match(action_ref)
+    } else {
+        sha_pinned_re.is_match(action_ref)
+    };
+    if !valid {
+        violations.push(format!("line {line_no}: {action_ref}"));
+    }
+}
+
+fn unpinned_workflow_actions(source: &str) -> Vec<String> {
+    let uses_key_re = regex(r#"^["']?uses["']?\s*:\s*(.*)$"#);
+    let block_scalar_re = regex(r#"^["']?[A-Za-z0-9_-]+["']?\s*:\s*[>|][0-9+-]*(?:\s+#.*)?$"#);
+    let flow_map_re = regex(r"\{([^}]*)\}");
+    let flow_uses_re = regex(r#"(?:^|[\s,])["']?uses["']?\s*:\s*([^,}]+)"#);
+    let mut violations = Vec::new();
+    let mut block_indent: Option<usize> = None;
+
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        let line_indent = line.len() - line.trim_start().len();
+        if let Some(base_indent) = block_indent {
+            if !trimmed.is_empty() && line_indent > base_indent {
+                continue;
+            }
+            block_indent = None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let candidate = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+        let key_indent = line.len() - candidate.len();
+
+        if let Some(caps) = uses_key_re.captures(candidate) {
+            check_action_ref(&caps[1], idx + 1, &mut violations);
+            continue;
+        }
+        if block_scalar_re.is_match(candidate) {
+            block_indent = Some(key_indent);
+            continue;
+        }
+        for flow in flow_map_re.captures_iter(candidate) {
+            for caps in flow_uses_re.captures_iter(&flow[1]) {
+                check_action_ref(&caps[1], idx + 1, &mut violations);
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn workflows_pin_actions_to_full_commit_shas() {
+    let mut checked = 0usize;
+    for dir in [".github", ".forgejo"] {
+        for path in files_under(dir, true) {
+            let is_yaml = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+                });
+            if !is_yaml {
+                continue;
+            }
+            let rel = path.to_str().expect("UTF-8 path");
+            let source = read(rel);
+            let violations = unpinned_workflow_actions(&source);
+            assert!(
+                violations.is_empty(),
+                "{rel} contains unpinned action references: {violations:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 5,
+        "expected workflow files under .github and .forgejo"
+    );
+}
+
+#[test]
+fn workflow_pin_check_rejects_unpinned_or_branch_refs() {
+    let valid = "\
+steps:
+  - name: This label mentions uses: docs only
+    uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+  - uses: \"dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1\"
+  - uses: ./local-action
+  - uses: docker://example.com/tool@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  - run: |
+      # uses: actions/checkout@main inside a script comment must be ignored
+      echo ok
+  - { uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262', with: {} }
+";
+    assert_eq!(unpinned_workflow_actions(valid), Vec::<String>::new());
+
+    let invalid = "\
+steps:
+  - uses: actions/checkout@main
+  - uses: actions/checkout@v4
+  - uses: dtolnay/rust-toolchain@stable
+  - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af67726
+  - uses: actions/checkout@11D5960A326750D5838078E36CF38B85AF677262
+  - uses: docker://example.com/tool:latest
+  - { uses: actions/checkout@main }
+  - \"uses\": actions/checkout@main
+  - 'uses': actions/checkout@v4
+  - uses: >
+      actions/checkout@main
+  - run: |
+      echo ok
+    uses: actions/checkout@main
+  - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'junk
+";
+    let violations = unpinned_workflow_actions(invalid);
+    assert_eq!(
+        violations.len(),
+        12,
+        "unexpected violations: {violations:?}"
+    );
 }
 
 fn non_documentation_addresses(source: &str) -> Vec<&str> {
