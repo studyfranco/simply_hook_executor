@@ -100,7 +100,9 @@ jobs:
           trap 'rm -f -- "$CURL_CFG"' EXIT INT TERM HUP
           LINK_BODY="$(mktemp)"
           trap 'rm -f -- "$CURL_CFG" "$LINK_BODY"' EXIT INT TERM HUP
-          chmod 0600 "$CURL_CFG" "$LINK_BODY"
+          PKG_META="$(mktemp)"
+          trap 'rm -f -- "$CURL_CFG" "$LINK_BODY" "$PKG_META"' EXIT INT TERM HUP
+          chmod 0600 "$CURL_CFG" "$LINK_BODY" "$PKG_META"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
 
           CURL_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff)
@@ -118,6 +120,28 @@ jobs:
             --upload-file dist/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
           curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
             --upload-file dist/commit.txt "${PKG_BASE}/commit.txt"
+
+          meta_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o "$PKG_META" -w '%{http_code}' \
+            "${PKG_API}/latest")"
+          echo "GET latest metadata -> HTTP $meta_status"
+          linked_repo=""
+          if [[ "$meta_status" == "200" ]]; then
+            if command -v jq >/dev/null 2>&1; then
+              linked_repo="$(jq -r '.repository.full_name // empty' "$PKG_META")"
+            elif command -v python3 >/dev/null 2>&1; then
+              linked_repo="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); repo = data.get("repository") if isinstance(data, dict) else None; full_name = repo.get("full_name") if isinstance(repo, dict) else None; print(full_name if isinstance(full_name, str) else "")' "$PKG_META")"
+            fi
+          fi
+          expected_repo="${REPO_OWNER}/${REPO_NAME}"
+          if [[ -n "$linked_repo" ]]; then
+            if [[ "${linked_repo,,}" == "${expected_repo,,}" ]]; then
+              echo "Package already linked to ${expected_repo} (skipping POST link)"
+              exit 0
+            else
+              echo "Package is linked to unexpected repository: ${linked_repo} (expected ${expected_repo})" >&2
+              exit 1
+            fi
+          fi
 
           link_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o "$LINK_BODY" -w '%{http_code}' \
             -X POST "${PKG_API}/-/link/${REPO_NAME}")"
