@@ -1,66 +1,46 @@
-name: Forgejo Release Package
-
-"on":
-  push:
-    branches:
-      - master
-  workflow_dispatch:
-
+name: CI Rust
+"on": [push, pull_request]
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
-  package:
-    name: Build Linux release binary and publish latest package
+  rust:
     runs-on: e2e
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.sha }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Audit dependencies, fetch crates and build release binary
+      - name: Generate lockfile and fetch dependencies
+        run: |
+          rm -f Cargo.lock && cargo generate-lockfile --quiet && cargo fetch
+      - name: Clippy, tests (zero failures, zero ignored) and single release build
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
-          rm -f Cargo.lock && cargo generate-lockfile --quiet
-          cargo audit --deny warnings
-          if tree_out="$(cargo tree -i chrono 2>&1)"; then
-            echo "chrono must not appear in dependency graph:" >&2
-            printf '%s\n' "$tree_out" >&2
-            exit 1
-          elif [[ "$tree_out" != *"did not match any packages"* ]]; then
-            echo "Unexpected error from cargo tree -i chrono:" >&2
-            printf '%s\n' "$tree_out" >&2
-            exit 1
-          fi
-          cargo fetch
-          cargo build --release --offline --bin simply_hook_executor
-
-      - name: Stage release binary, checksum and commit metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
-          BIN_PATH="${CARGO_TARGET_DIR:-target}/release/simply_hook_executor"
-          test -x "$BIN_PATH"
-          rm -rf dist
-          mkdir -p dist
-          cp "$BIN_PATH" dist/simply_hook_executor
-          chmod 0755 dist/simply_hook_executor
-          (cd dist && sha256sum simply_hook_executor > SHA256SUMS)
-          printf '%s' "$HEAD_SHA" > dist/commit.txt
-
-      - name: Publish single permanent latest Forgejo package
+          cargo clippy --all-targets --offline -- -D warnings
+          cargo test --offline --all-targets | awk '
+              { print }
+              /^test result: / {
+                  summaries++
+                  if ($0 !~ /; 0 failed; 0 ignored;/) {
+                      invalid = 1
+                  }
+              }
+              END {
+                  if (!summaries || invalid) {
+                      print "Cargo tests must report zero failures and zero ignored tests in every suite." > "/dev/stderr"
+                      exit 1
+                  }
+              }
+          '
+          cargo build --release --offline --bins
+      - name: Publish single-version CI binary for E2E
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
         shell: bash
         env:
           TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -92,17 +72,25 @@ jobs:
             (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "Invalid HTTPS registry port" >&2; exit 1; }
           fi
 
-          PKG_BASE="${ORIGIN}/api/packages/${REPO_OWNER}/generic/${REPO_NAME}/latest"
-          PKG_API="${ORIGIN}/api/v1/packages/${REPO_OWNER}/generic/${REPO_NAME}"
+          BIN_PATH="${CARGO_TARGET_DIR:-target}/release/simply_hook_executor"
+          test -f "$BIN_PATH" && ! test -L "$BIN_PATH" && test -x "$BIN_PATH"
+
+          PKG_BASE="${ORIGIN}/api/packages/${REPO_OWNER}/generic/${REPO_NAME}-ci/latest"
+          PKG_API="${ORIGIN}/api/v1/packages/${REPO_OWNER}/generic/${REPO_NAME}-ci"
 
           umask 077
+          CURL_CFG=""
+          TMP_COMMIT=""
+          TMP_SUMS=""
+          LINK_BODY=""
+          PKG_META=""
+          trap 'rm -f -- "$CURL_CFG" "$TMP_COMMIT" "$TMP_SUMS" "$LINK_BODY" "$PKG_META"' EXIT INT TERM HUP
           CURL_CFG="$(mktemp)"
-          trap 'rm -f -- "$CURL_CFG"' EXIT INT TERM HUP
+          TMP_COMMIT="$(mktemp)"
+          TMP_SUMS="$(mktemp)"
           LINK_BODY="$(mktemp)"
-          trap 'rm -f -- "$CURL_CFG" "$LINK_BODY"' EXIT INT TERM HUP
           PKG_META="$(mktemp)"
-          trap 'rm -f -- "$CURL_CFG" "$LINK_BODY" "$PKG_META"' EXIT INT TERM HUP
-          chmod 0600 "$CURL_CFG" "$LINK_BODY" "$PKG_META"
+          chmod 0600 "$CURL_CFG" "$TMP_COMMIT" "$TMP_SUMS" "$LINK_BODY" "$PKG_META"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$CURL_CFG"
 
           CURL_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff)
@@ -114,12 +102,18 @@ jobs:
             *) echo "Unexpected HTTP status on DELETE latest: $del_status" >&2; exit 1 ;;
           esac
 
+          printf '%s' "$HEAD_SHA" > "$TMP_COMMIT"
+          (
+            cd "${CARGO_TARGET_DIR:-target}/release"
+            sha256sum simply_hook_executor > "$TMP_SUMS"
+          )
+
           curl "${CURL_OPTS[@]}" -fsS --max-time 300 -K "$CURL_CFG" -X PUT \
-            --upload-file dist/simply_hook_executor "${PKG_BASE}/simply_hook_executor"
+            --upload-file "$BIN_PATH" "${PKG_BASE}/simply_hook_executor"
           curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
-            --upload-file dist/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
+            --upload-file "$TMP_SUMS" "${PKG_BASE}/SHA256SUMS"
           curl "${CURL_OPTS[@]}" -fsS --max-time 60 -K "$CURL_CFG" -X PUT \
-            --upload-file dist/commit.txt "${PKG_BASE}/commit.txt"
+            --upload-file "$TMP_COMMIT" "${PKG_BASE}/commit.txt"
 
           meta_status="$(curl "${CURL_OPTS[@]}" -sS --max-time 60 -K "$CURL_CFG" -o "$PKG_META" -w '%{http_code}' \
             "${PKG_API}/latest")"
@@ -164,3 +158,13 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          API_TOKEN: ${{ github.token }}
+          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          WAIT_CONTEXTS: "CI Web / web (push),CI Fmt / fmt (push),CI Audit / audit (push)"
+          DISPATCH_WORKFLOWS: "ci-e2e.yml"
+          DISPATCH_TARGET_RUN_TITLES: "CI E2E"
+          DISPATCH_REF: "master"
+        run: node scripts/ci-dispatch.mjs
