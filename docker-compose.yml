@@ -4,6 +4,9 @@ services:
   simply-hook-executor:
     build: .
     container_name: simply_hook_executor
+    # Rootless-compatible image (no hardcoded USER in Dockerfile).
+    # Uncomment and match ownership of ./data to run as an unprivileged UID:GID:
+    # user: "1000:1000"
     ports:
       - "3000:3000"
     environment:

@@ -16,6 +16,10 @@ command on this box" — without ever handing an untrusted caller a shell.
   per-hook `execute`/`manage` rights plus a handful of global privileges (manage keys, create
   hooks) and its own concurrency budget.
 
+## Architecture
+
+![simply_hook_executor architecture and security boundary](docs/assets/architecture.svg)
+
 ## Security model
 
 Executing arbitrary local scripts on request is exactly as dangerous as it sounds, so the
@@ -298,7 +302,10 @@ docker compose up --build
 ```
 
 This persists the database under `./data`, mounts `./hooks` read-only at `/opt/hooks` (hook
-scripts must exist *inside* the container to be executable), and exposes port `3000`.
+scripts must exist *inside* the container to be executable), and exposes port `3000`. The
+container image is rootless-compatible (no hardcoded `USER` in `Dockerfile`), built from
+`rust:slim` onto `ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal`, and can be pinned to an unprivileged
+UID/GID via `user:` in `docker-compose.yml` once `./data` matches that ownership.
 
 ## API Reference
 
@@ -495,7 +502,9 @@ See [AGENT.MD](AGENT.MD) for the full architectural/security ruleset this projec
 against, [docs/INDEX.md](docs/INDEX.md) for the complete role-oriented documentation map, [docs/architecture/FILE_MAP.MD](docs/architecture/FILE_MAP.MD) for the file-by-file map, [docs/contracts/SCHEMA.MD](docs/contracts/SCHEMA.MD) for the database schema, and [docs/contracts/RBAC_MODEL.md](docs/contracts/RBAC_MODEL.md) for the normative RBAC specification.
 
 ## Last Update
-2026-12-15
+2026-12-25
+- Aligned `Dockerfile` runtime base image to `ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal` (unpinned, rootless-compatible without hardcoded `USER`).
+- Documented rootless `user:` support in `docker-compose.yml` and added SVG architecture diagram at `docs/assets/architecture.svg`.
 - Adopted STDD v1.3.0 (`docs/specs/FEATURES.md` `REQ-001`..`REQ-015`, `docs/contracts/UI_CONTRACT.md`, `tests_blackbox/` API + Chromium CDP browser suite, `scripts/verify_req_traceability.sh`, and multi-stage CI).
 - Normalized documentation layout under `docs/` indexed by `docs/INDEX.md` (with `AGENT.MD` and `README.md` as the sole root Markdown files and zero working/scratch `.md` files in Git).
 - Updated Admin WebUI to Breeze Dark parity (`.identity-pill` header badge, opacity-only `fadeIn`, `#383e45`/`#565b63` login card & modal surfaces) and updated `Cargo.lock` (`curve25519-dalek` `5.1.0`, `pin-project-lite` `0.2.19`) for zero-ignore `cargo audit --deny warnings`.

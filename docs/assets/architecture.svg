@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">simply_hook_executor Architecture and Request Flow</title>
+  <desc id="desc">Authenticated HTTP and webhook requests flow through TLS reverse proxy into Axum API and Breeze Dark SPA, authentication and RBAC guards, SQLite or PostgreSQL storage, and the no-shell local or SSH hook execution engine.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1cdc9a"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3daee9"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e74c3c"/>
+    </marker>
+    <style>
+      .bg { fill: #232629; }
+      .zone { fill: #2a2e33; stroke: #4d5057; stroke-width: 1.5; stroke-dasharray: 6 4; rx: 10; }
+      .zone-ext { fill: #2a2e33; stroke: #3daee9; stroke-width: 1.2; stroke-dasharray: 5 4; rx: 10; }
+      .card { fill: #31363b; stroke: #565b63; stroke-width: 1.5; rx: 8; }
+      .card-accent { fill: #383e45; stroke: #1cdc9a; stroke-width: 1.6; rx: 8; }
+      .card-danger { fill: #383e45; stroke: #e74c3c; stroke-width: 1.4; rx: 8; }
+      .title { font-family: Inter, system-ui, -apple-system, sans-serif; font-size: 16px; font-weight: 700; fill: #eff0f1; }
+      .subtitle { font-family: Inter, system-ui, -apple-system, sans-serif; font-size: 11px; fill: #bdc3c7; }
+      .zone-label { font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; fill: #1cdc9a; }
+      .zone-label-blue { font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; fill: #3daee9; }
+      .box-title { font-family: Inter, system-ui, -apple-system, sans-serif; font-size: 13px; font-weight: 700; fill: #eff0f1; }
+      .box-sub { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; fill: #bdc3c7; }
+      .badge { font-family: 'JetBrains Mono', monospace; font-size: 10px; fill: #1cdc9a; }
+      .badge-red { font-family: 'JetBrains Mono', monospace; font-size: 10px; fill: #ff7b6b; }
+      .flow { fill: none; stroke: #1cdc9a; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #3daee9; stroke-width: 1.8; marker-end: url(#arrow-blue); }
+      .flow-red { fill: none; stroke: #e74c3c; stroke-width: 1.8; marker-end: url(#arrow-red); }
+      .edge-label { font-family: 'JetBrains Mono', monospace; font-size: 9.5px; fill: #bdc3c7; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="420"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="34">simply_hook_executor — Architecture &amp; Security Boundary</text>
+  <text class="subtitle" x="28" y="52">Authenticated HTTP/webhook trigger daemon · Rust + Axum + SeaORM (SQLite / PostgreSQL) · Zero-shell execution</text>
+
+  <!-- External zone -->
+  <rect class="zone-ext" x="24" y="74" width="188" height="318"/>
+  <text class="zone-label-blue" x="38" y="96">ext (optional ingress)</text>
+
+  <rect class="card" x="38" y="114" width="160" height="72"/>
+  <text class="box-title" x="52" y="138">Clients &amp; Operators</text>
+  <text class="box-sub" x="52" y="156">Browser SPA (HTTPS)</text>
+  <text class="box-sub" x="52" y="172">hooks.example.com</text>
+
+  <rect class="card" x="38" y="210" width="160" height="72"/>
+  <text class="box-title" x="52" y="234">Reverse Proxy</text>
+  <text class="box-sub" x="52" y="252">TLS + subpath prefix</text>
+  <text class="box-sub" x="52" y="268">TRUSTED_PROXIES</text>
+
+  <rect class="card" x="38" y="304" width="160" height="72"/>
+  <text class="box-title" x="52" y="328">Internal Siblings</text>
+  <text class="box-sub" x="52" y="346">simply_ip_vault</text>
+  <text class="box-sub" x="52" y="362">CANONICAL_V1 HMAC</text>
+
+  <!-- Isolate zone -->
+  <rect class="zone" x="238" y="74" width="718" height="318"/>
+  <text class="zone-label" x="254" y="96">isolate (internal: true)</text>
+
+  <!-- Core Daemon Container -->
+  <rect class="card-accent" x="258" y="114" width="430" height="262"/>
+  <text class="box-title" x="276" y="138">simply_hook_executor daemon</text>
+  <text class="badge" x="556" y="138">rootless / port 3000</text>
+
+  <!-- Sub-boxes inside daemon -->
+  <rect class="card" x="276" y="156" width="186" height="86"/>
+  <text class="box-title" x="290" y="179">Auth &amp; Replay Layer</text>
+  <text class="box-sub" x="290" y="198">X-API-Key (SHA-256)</text>
+  <text class="box-sub" x="290" y="214">HMAC-SHA256 ±300 s</text>
+  <text class="box-sub" x="290" y="230">CIDR bound_ips ACL</text>
+
+  <rect class="card" x="484" y="156" width="186" height="86"/>
+  <text class="box-title" x="498" y="179">RBAC Guards &amp; API</text>
+  <text class="box-sub" x="498" y="198">MasterPin + R1–R7</text>
+  <text class="box-sub" x="498" y="214">/api/* · /webhook/*</text>
+  <text class="box-sub" x="498" y="230">/health · /ready</text>
+
+  <rect class="card" x="276" y="268" width="186" height="88"/>
+  <text class="box-title" x="290" y="291">Secret Cipher &amp; State</text>
+  <text class="box-sub" x="290" y="310">XChaCha20-Poly1305</text>
+  <text class="box-sub" x="290" y="326">*_FILE fail-closed</text>
+  <text class="box-sub" x="290" y="342">Semaphore budgets</text>
+
+  <rect class="card" x="484" y="268" width="186" height="88"/>
+  <text class="box-title" x="498" y="291">Execution Engine</text>
+  <text class="box-sub" x="498" y="310">No shell (argv only)</text>
+  <text class="box-sub" x="498" y="326">env_clear + allowlist</text>
+  <text class="box-sub" x="498" y="342">SIGKILL process group</text>
+
+  <!-- Storage & Execution Targets -->
+  <rect class="card" x="726" y="114" width="212" height="90"/>
+  <text class="box-title" x="742" y="138">Database (SeaORM 2)</text>
+  <text class="box-sub" x="742" y="158">SQLite WAL (default)</text>
+  <text class="box-sub" x="742" y="174">PostgreSQL / MySQL</text>
+  <text class="box-sub" x="742" y="190">keys · hooks · audit</text>
+
+  <rect class="card" x="726" y="220" width="212" height="72"/>
+  <text class="box-title" x="742" y="244">Local Hook Scripts</text>
+  <text class="box-sub" x="742" y="262">ALLOWED_SCRIPT_ROOTS</text>
+  <text class="box-sub" x="742" y="278">/opt/hooks (read-only)</text>
+
+  <rect class="card-danger" x="726" y="306" width="212" height="70"/>
+  <text class="box-title" x="742" y="330">SSH / sudo Targets</text>
+  <text class="box-sub" x="742" y="348">Host key fingerprint</text>
+  <text class="badge-red" x="742" y="364">run_as_user (master)</text>
+
+  <!-- Connections -->
+  <path class="flow-blue" d="M 118 186 L 118 208"/>
+  <path class="flow-blue" d="M 198 246 L 274 200"/>
+  <text class="edge-label" x="206" y="210">HTTP</text>
+
+  <path class="flow" d="M 198 340 L 236 340 L 236 220 L 274 220"/>
+  <path class="flow" d="M 462 199 L 482 199"/>
+  <path class="flow" d="M 577 242 L 577 266"/>
+  <path class="flow" d="M 462 312 L 482 312"/>
+
+  <path class="flow" d="M 670 176 L 724 159"/>
+  <path class="flow" d="M 670 296 L 724 256"/>
+  <path class="flow-red" d="M 670 330 L 724 341"/>
+
+  <!-- Footer -->
+  <text class="subtitle" x="28" y="408">Synthetic RFC 2606 / RFC 5737 documentation placeholders only. Strict CSP headers mounted outside /api.</text>
+</svg>
