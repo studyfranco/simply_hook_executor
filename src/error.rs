@@ -84,27 +84,40 @@ pub enum AppError {
 }
 
 fn is_transient_lock_error(err: &sea_orm::DbErr) -> bool {
-    if matches!(err, sea_orm::DbErr::ConnectionAcquire(_)) {
+    use sea_orm::{
+        DbErr, RuntimeErr, SqlxError, SqlxMySqlError, SqlxPostgresError, SqlxSqliteError,
+    };
+
+    if matches!(err, DbErr::ConnectionAcquire(_)) {
         return true;
     }
-    let (sea_orm::DbErr::Conn(runtime_err)
-    | sea_orm::DbErr::Exec(runtime_err)
-    | sea_orm::DbErr::Query(runtime_err)) = err
+    let (DbErr::Conn(runtime_err) | DbErr::Exec(runtime_err) | DbErr::Query(runtime_err)) = err
     else {
         return false;
     };
-    let sea_orm::RuntimeErr::SqlxError(sqlx_err) = runtime_err else {
+    let RuntimeErr::SqlxError(sqlx_err) = runtime_err else {
         return false;
     };
     match sqlx_err.as_ref() {
-        sea_orm::SqlxError::PoolTimedOut => true,
-        sea_orm::SqlxError::Database(db_err) => match db_err.code().as_deref() {
-            Some("55P03" | "40001" | "40P01") => true,
-            Some(code) => code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6)),
-            None => false,
-        },
+        SqlxError::PoolTimedOut | SqlxError::PoolClosed => true,
+        SqlxError::Database(db_err) => {
+            if let Some(mysql) = db_err.try_downcast_ref::<SqlxMySqlError>() {
+                return is_mysql_contention(mysql.number());
+            }
+            if let Some(postgres) = db_err.try_downcast_ref::<SqlxPostgresError>() {
+                return matches!(postgres.code(), "55P03" | "40001" | "40P01");
+            }
+            db_err.try_downcast_ref::<SqlxSqliteError>().is_some()
+                && db_err.code().is_some_and(|code| {
+                    code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6))
+                })
+        }
         _ => false,
     }
+}
+
+fn is_mysql_contention(number: u16) -> bool {
+    matches!(number, 1205 | 1213 | 3572) // Lock wait timeout, deadlock, NOWAIT conflict.
 }
 
 impl IntoResponse for AppError {
@@ -264,6 +277,14 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
 
+        let pool_closed = AppError::DbError(sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(
+            std::sync::Arc::new(sea_orm::SqlxError::PoolClosed),
+        )));
+        assert_eq!(
+            pool_closed.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
         let conn_acquire = AppError::DbError(sea_orm::DbErr::ConnectionAcquire(
             sea_orm::ConnAcquireErr::Timeout,
         ));
@@ -271,6 +292,13 @@ mod tests {
             conn_acquire.into_response().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+
+        for code in [1205, 1213, 3572] {
+            assert!(is_mysql_contention(code));
+        }
+        for code in [5, 261, 1062, 1452] {
+            assert!(!is_mysql_contention(code));
+        }
 
         let generic = AppError::DbError(sea_orm::DbErr::Custom("boom".to_owned()));
         assert_eq!(

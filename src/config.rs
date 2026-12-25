@@ -674,14 +674,14 @@ impl RuntimeConfig {
             )
             .max(1),
             max_output_bytes: parse_or_warn("MAX_OUTPUT_BYTES", defaults.max_output_bytes),
-            // Clamped to at least 1s: a zero or negative window would reject every request,
-            // including correctly-signed ones, which is a configuration foot-gun rather than a
-            // security posture anyone intends.
+            // Clamped to 1..=1800s: a zero or negative window would reject every request, and
+            // `ReplayGuard` remembers signatures for `2 * signature_max_age_seconds` up to its
+            // 3600s ceiling, so capping here prevents a silent replay gap for future timestamps.
             signature_max_age_seconds: parse_or_warn(
                 "SIGNATURE_MAX_AGE_SECONDS",
                 defaults.signature_max_age_seconds,
             )
-            .max(1),
+            .clamp(1, 1800),
             require_signed_requests: parse_bool_or_warn(
                 "REQUIRE_SIGNED_REQUESTS",
                 defaults.require_signed_requests,
@@ -800,6 +800,8 @@ pub enum SecretSource {
     FileEnvVar,
     /// Mounted secret entry under `/run/secrets/<var_lowercase>`.
     DefaultSecretFile,
+    /// Direct `<VAR>` environment variable.
+    EnvVar,
 }
 
 impl std::fmt::Display for SecretSource {
@@ -807,6 +809,7 @@ impl std::fmt::Display for SecretSource {
         match self {
             Self::FileEnvVar => f.write_str("configured *_FILE path"),
             Self::DefaultSecretFile => f.write_str("mounted /run/secrets entry"),
+            Self::EnvVar => f.write_str("environment variable"),
         }
     }
 }
@@ -952,11 +955,11 @@ fn read_secret_file_optional(
     Ok(Some(trimmed.to_owned()))
 }
 
-fn resolve_secret_from_sources(
+fn resolve_secret_from_os_sources(
     var_name: &str,
     file_env: Option<&std::ffi::OsStr>,
     default_path: &std::path::Path,
-    direct_env: Option<&str>,
+    direct_env: Option<&std::ffi::OsStr>,
 ) -> Result<Option<String>, SecretLoadError> {
     if let Some(raw_path) = file_env {
         let path_buf = if let Some(path_str) = raw_path.to_str() {
@@ -987,10 +990,19 @@ fn resolve_secret_from_sources(
         return Ok(Some(secret));
     }
 
-    Ok(direct_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned))
+    let Some(raw) = direct_env else {
+        return Ok(None);
+    };
+    let text = raw.to_str().ok_or_else(|| SecretLoadError::InvalidUtf8 {
+        var_name: var_name.to_owned(),
+        source_kind: SecretSource::EnvVar,
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
 }
 
 /// Reads a secret from `<VAR>_FILE`, `/run/secrets/<var_lowercase>`, or `<VAR>`.
@@ -1007,8 +1019,8 @@ fn resolve_secret_from_sources(
 pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, SecretLoadError> {
     let file_env = std::env::var_os(format!("{var_name}_FILE"));
     let default_path = PathBuf::from(format!("/run/secrets/{}", var_name.to_ascii_lowercase()));
-    let direct_env = std::env::var(var_name).ok();
-    resolve_secret_from_sources(
+    let direct_env = std::env::var_os(var_name);
+    resolve_secret_from_os_sources(
         var_name,
         file_env.as_deref(),
         &default_path,
@@ -1342,6 +1354,20 @@ mod tests {
     /// predicate it conceptually is, for the tests that enumerate both sides of it.
     fn is_hostname_like(candidate: &str) -> bool {
         hostname_rejection(candidate).is_none()
+    }
+
+    fn resolve_secret_from_sources(
+        var_name: &str,
+        file_env: Option<&std::ffi::OsStr>,
+        default_path: &std::path::Path,
+        direct_env: Option<&str>,
+    ) -> Result<Option<String>, SecretLoadError> {
+        resolve_secret_from_os_sources(
+            var_name,
+            file_env,
+            default_path,
+            direct_env.map(std::ffi::OsStr::new),
+        )
     }
 
     mod initial_master_key_tests {
@@ -2374,5 +2400,44 @@ mod tests {
             ));
             assert!(!err.to_string().contains("secret-fifo-marker"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_secret_validates_direct_env_utf8_only_after_file_sources() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absent_default = dir.path().join("absent_secret");
+        let invalid_utf8 = OsStr::from_bytes(b"\xff\xfe");
+
+        // No file source: direct env invalid UTF-8 fails closed with EnvVar source kind.
+        let err = resolve_secret_from_os_sources(
+            "INITIAL_MASTER_KEY",
+            None,
+            &absent_default,
+            Some(invalid_utf8),
+        )
+        .expect_err("invalid UTF-8 direct env must fail closed");
+        assert!(matches!(
+            err,
+            SecretLoadError::InvalidUtf8 {
+                source_kind: SecretSource::EnvVar,
+                ..
+            }
+        ));
+
+        // Higher-priority *_FILE source wins over unused invalid UTF-8 direct env.
+        let secret_file = dir.path().join("valid_secret");
+        std::fs::write(&secret_file, "from-file\n").expect("write secret file");
+        let value = resolve_secret_from_os_sources(
+            "INITIAL_MASTER_KEY",
+            Some(secret_file.as_os_str()),
+            &absent_default,
+            Some(invalid_utf8),
+        )
+        .expect("file source must win over invalid direct env");
+        assert_eq!(value.as_deref(), Some("from-file"));
     }
 }

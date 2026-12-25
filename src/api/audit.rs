@@ -124,7 +124,7 @@ pub(crate) async fn list_audit_logs(
     }
 
     let logs = q
-        .limit(query.limit.unwrap_or(DEFAULT_PAGE_LIMIT))
+        .limit(query.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, 500))
         .offset(query.offset.unwrap_or(0))
         .all(&state.db)
         .await?;

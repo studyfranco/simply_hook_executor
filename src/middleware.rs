@@ -49,9 +49,26 @@ async fn read_bounded_body(
     req: Request<Body>,
 ) -> Result<(axum::http::request::Parts, axum::body::Bytes), AppError> {
     let (parts, body) = req.into_parts();
+    if parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > MAX_SIGNED_BODY_BYTES as u64)
+    {
+        return Err(AppError::BodyRejected(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body too large to verify".to_owned(),
+        ));
+    }
     let bytes = axum::body::to_bytes(body, MAX_SIGNED_BODY_BYTES)
         .await
-        .map_err(|_| AppError::InvalidInput("Request body too large to verify".to_owned()))?;
+        .map_err(|_| {
+            AppError::BodyRejected(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body too large to verify".to_owned(),
+            )
+        })?;
     Ok((parts, bytes))
 }
 
@@ -65,6 +82,8 @@ frame-ancestors 'none'";
 /// `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) to every response if not
 /// already set by an inner handler.
 pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers
@@ -81,6 +100,11 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Resp
     headers
         .entry(axum::http::header::X_FRAME_OPTIONS)
         .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    if is_api {
+        headers
+            .entry(axum::http::header::CACHE_CONTROL)
+            .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -105,8 +129,10 @@ fn validate_timestamp(raw: &str, max_age_seconds: i64) -> Result<(), AppError> {
         ))
     })?;
 
-    let skew = (time::OffsetDateTime::now_utc().unix_timestamp() - presented).abs();
-    if skew > max_age_seconds {
+    let skew = time::OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .abs_diff(presented);
+    if !u64::try_from(max_age_seconds).is_ok_and(|max_age| skew <= max_age) {
         return Err(AppError::Unauthorized(format!(
             "Request timestamp is outside the permitted {max_age_seconds}s window (off by {skew}s); \
              check the client's clock, or re-sign the request"

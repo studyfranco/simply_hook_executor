@@ -1326,7 +1326,7 @@ async fn assert_signed_payload_limits(
     .await;
     assert_eq!(
         response.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::PAYLOAD_TOO_LARGE,
         "an oversized body must be refused"
     );
     assert!(response.string("error").contains("too large"));

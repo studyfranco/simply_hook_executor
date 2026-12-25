@@ -52,7 +52,12 @@ impl AppState {
         config: Arc<RuntimeConfig>,
         cipher: Arc<SecretCipher>,
     ) -> Self {
-        let replay_guard = Arc::new(ReplayGuard::new(config.signature_max_age_seconds));
+        // Double the configured skew allowance to cover the symmetric `[-max_age, +max_age]`
+        // window; `RuntimeConfig` caps `signature_max_age_seconds` at 1800s to stay within
+        // `ReplayGuard`'s 3600s ceiling.
+        let replay_guard = Arc::new(ReplayGuard::new(
+            config.signature_max_age_seconds.saturating_mul(2),
+        ));
         Self {
             db,
             config,
