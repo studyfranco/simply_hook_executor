@@ -542,7 +542,7 @@ pub(crate) fn extract_parameter_map(
     let value: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| AppError::InvalidInput(format!("Invalid JSON body: {e}")))?;
 
-    let object = match value {
+    let mut object = match value {
         serde_json::Value::Object(map) => map,
         serde_json::Value::Null => return Ok(serde_json::Map::new()),
         _ => {
@@ -552,9 +552,13 @@ pub(crate) fn extract_parameter_map(
         }
     };
 
-    match object.get("parameters") {
-        Some(serde_json::Value::Object(inner)) => Ok(inner.clone()),
-        Some(serde_json::Value::Null) | None => Ok(object),
+    match object.remove("parameters") {
+        Some(serde_json::Value::Object(inner)) => Ok(inner),
+        Some(serde_json::Value::Null) => {
+            object.insert("parameters".to_owned(), serde_json::Value::Null);
+            Ok(object)
+        }
+        None => Ok(object),
         Some(_) => Err(AppError::InvalidInput(
             "'parameters' must be a JSON object".to_owned(),
         )),

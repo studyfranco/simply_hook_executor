@@ -45,6 +45,16 @@ pub const HMAC_ONLY_DEFAULT_HEADER: &str = "X-Signature-256";
 /// already decided not to accept.
 const MAX_SIGNED_BODY_BYTES: usize = crate::MAX_REQUEST_BODY_BYTES;
 
+async fn read_bounded_body(
+    req: Request<Body>,
+) -> Result<(axum::http::request::Parts, axum::body::Bytes), AppError> {
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_SIGNED_BODY_BYTES)
+        .await
+        .map_err(|_| AppError::InvalidInput("Request body too large to verify".to_owned()))?;
+    Ok((parts, bytes))
+}
+
 /// Strict Content-Security-Policy matching the bundled zero-build vanilla SPA (no inline scripts,
 /// no inline styles, no external runtime assets, no framing).
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
@@ -402,12 +412,7 @@ async fn authenticate_bearer_key(
 
             let secret = recover_signing_secret(state, &key_record)?;
 
-            let (parts, body) = req.into_parts();
-            let bytes = axum::body::to_bytes(body, MAX_SIGNED_BODY_BYTES)
-                .await
-                .map_err(|_| {
-                    AppError::InvalidInput("Request body too large to verify".to_owned())
-                })?;
+            let (parts, bytes) = read_bounded_body(req).await?;
 
             // The canonical string a keyed signature is verified against, in precedence order:
             //
@@ -774,12 +779,7 @@ pub(crate) async fn invocation_auth_middleware(
                     .ok_or_else(invocation_unauthorized)?;
 
                 let secret = recover_hook_secret(&state, &target)?;
-                let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, MAX_SIGNED_BODY_BYTES)
-                    .await
-                    .map_err(|_| {
-                        AppError::InvalidInput("Request body too large to verify".to_owned())
-                    })?;
+                let (parts, bytes) = read_bounded_body(req).await?;
                 verify_signature_with_prefix(&secret, &bytes, provided, prefix)
                     .map_err(|rejection| reject_signature(rejection, &target.name))?;
 

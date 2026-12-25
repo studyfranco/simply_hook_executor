@@ -1034,6 +1034,38 @@ pub(crate) struct InventoryRefusalDetails {
     inventory: Vec<OwnedEntity>,
 }
 
+async fn load_owned_entities<E>(
+    db: &sea_orm::DatabaseConnection,
+    entity_type: &'static str,
+    id_col: E::Column,
+    name_col: E::Column,
+    owner_col: E::Column,
+    subtree: &[Uuid],
+) -> Result<Vec<OwnedEntity>, AppError>
+where
+    E: EntityTrait,
+    E::Column: ColumnTrait,
+{
+    Ok(E::find()
+        .select_only()
+        .columns([id_col, name_col, owner_col])
+        .filter(owner_col.is_in(subtree.iter().copied()))
+        .order_by_asc(name_col)
+        .into_tuple::<(Uuid, String, Option<Uuid>)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|(id, name, owner_key_id)| {
+            owner_key_id.map(|current_owner| OwnedEntity {
+                entity_type,
+                id,
+                name,
+                current_owner,
+            })
+        })
+        .collect())
+}
+
 /// Walks the subtree rooted at `root` and collects everything any key in it owns.
 ///
 /// §6 is specific that the walk covers "the entire subtree being deleted", not just the named key.
@@ -1061,75 +1093,36 @@ pub(crate) async fn collect_subtree_inventory(
     // Soft-deleted hooks are included on purpose. A hook in the trash is still recoverable and
     // still owned; letting the cascade leave it ownerless would quietly make it master-only
     // forever, which is a decision the operator never made.
-    let mut inventory: Vec<OwnedEntity> = Hook::find()
-        .select_only()
-        .columns([
-            hook::Column::Id,
-            hook::Column::Name,
-            hook::Column::OwnerKeyId,
-        ])
-        .filter(hook::Column::OwnerKeyId.is_in(subtree.iter().copied()))
-        .order_by_asc(hook::Column::Name)
-        .into_tuple::<(Uuid, String, Option<Uuid>)>()
-        .all(db)
-        .await?
-        .into_iter()
-        .filter_map(|(id, name, owner_key_id)| {
-            owner_key_id.map(|current_owner| OwnedEntity {
-                entity_type: "hook",
-                id,
-                name,
-                current_owner,
-            })
-        })
-        .collect();
-
+    let mut inventory = load_owned_entities::<Hook>(
+        db,
+        "hook",
+        hook::Column::Id,
+        hook::Column::Name,
+        hook::Column::OwnerKeyId,
+        &subtree,
+    )
+    .await?;
     inventory.extend(
-        SshTarget::find()
-            .select_only()
-            .columns([
-                ssh_target::Column::Id,
-                ssh_target::Column::Name,
-                ssh_target::Column::OwnerKeyId,
-            ])
-            .filter(ssh_target::Column::OwnerKeyId.is_in(subtree.iter().copied()))
-            .order_by_asc(ssh_target::Column::Name)
-            .into_tuple::<(Uuid, String, Option<Uuid>)>()
-            .all(db)
-            .await?
-            .into_iter()
-            .filter_map(|(id, name, owner_key_id)| {
-                owner_key_id.map(|current_owner| OwnedEntity {
-                    entity_type: "ssh_target",
-                    id,
-                    name,
-                    current_owner,
-                })
-            }),
+        load_owned_entities::<SshTarget>(
+            db,
+            "ssh_target",
+            ssh_target::Column::Id,
+            ssh_target::Column::Name,
+            ssh_target::Column::OwnerKeyId,
+            &subtree,
+        )
+        .await?,
     );
-
     inventory.extend(
-        SshCredential::find()
-            .select_only()
-            .columns([
-                ssh_credential::Column::Id,
-                ssh_credential::Column::Name,
-                ssh_credential::Column::OwnerKeyId,
-            ])
-            .filter(ssh_credential::Column::OwnerKeyId.is_in(subtree.iter().copied()))
-            .order_by_asc(ssh_credential::Column::Name)
-            .into_tuple::<(Uuid, String, Option<Uuid>)>()
-            .all(db)
-            .await?
-            .into_iter()
-            .filter_map(|(id, name, owner_key_id)| {
-                owner_key_id.map(|current_owner| OwnedEntity {
-                    entity_type: "ssh_credential",
-                    id,
-                    name,
-                    current_owner,
-                })
-            }),
+        load_owned_entities::<SshCredential>(
+            db,
+            "ssh_credential",
+            ssh_credential::Column::Id,
+            ssh_credential::Column::Name,
+            ssh_credential::Column::OwnerKeyId,
+            &subtree,
+        )
+        .await?,
     );
 
     Ok((subtree, doomed, inventory))
@@ -1263,15 +1256,15 @@ async fn apply_key_deletion_resolutions(
             soft_delete_hooks_where(txn, caller_id, now, hook::Column::Id.is_in(hooks_to_delete))
                 .await?;
     }
-    for (to, hook_ids) in hooks_by_assignee {
-        counts.reassigned_hooks += Hook::update_many()
-            .col_expr(hook::Column::OwnerKeyId, Expr::value(Some(to)))
-            .col_expr(hook::Column::UpdatedAt, Expr::value(now))
-            .filter(hook::Column::Id.is_in(hook_ids))
-            .exec(txn)
-            .await?
-            .rows_affected;
-    }
+    counts.reassigned_hooks = reassign_owner::<Hook>(
+        txn,
+        now,
+        hook::Column::Id,
+        hook::Column::OwnerKeyId,
+        hook::Column::UpdatedAt,
+        hooks_by_assignee,
+    )
+    .await?;
 
     if !targets_to_delete.is_empty() || !targets_by_assignee.is_empty() {
         let (deleted_targets, reassigned_targets) =
@@ -1319,18 +1312,42 @@ async fn apply_ssh_target_resolutions(
             .rows_affected;
     }
 
+    let reassigned = reassign_owner::<SshTarget>(
+        txn,
+        now,
+        ssh_target::Column::Id,
+        ssh_target::Column::OwnerKeyId,
+        ssh_target::Column::UpdatedAt,
+        targets_by_assignee,
+    )
+    .await?;
+
+    Ok((deleted, reassigned))
+}
+
+async fn reassign_owner<E>(
+    txn: &sea_orm::DatabaseTransaction,
+    now: time::PrimitiveDateTime,
+    id_col: E::Column,
+    owner_col: E::Column,
+    updated_at_col: E::Column,
+    by_assignee: std::collections::HashMap<Uuid, Vec<Uuid>>,
+) -> Result<u64, AppError>
+where
+    E: EntityTrait,
+    E::Column: ColumnTrait,
+{
     let mut reassigned = 0u64;
-    for (to, target_ids) in targets_by_assignee {
-        reassigned += SshTarget::update_many()
-            .col_expr(ssh_target::Column::OwnerKeyId, Expr::value(Some(to)))
-            .col_expr(ssh_target::Column::UpdatedAt, Expr::value(now))
-            .filter(ssh_target::Column::Id.is_in(target_ids))
+    for (to, ids) in by_assignee {
+        reassigned += E::update_many()
+            .col_expr(owner_col, Expr::value(Some(to)))
+            .col_expr(updated_at_col, Expr::value(now))
+            .filter(id_col.is_in(ids))
             .exec(txn)
             .await?
             .rows_affected;
     }
-
-    Ok((deleted, reassigned))
+    Ok(reassigned)
 }
 
 async fn apply_ssh_credential_resolutions(
@@ -1364,16 +1381,15 @@ async fn apply_ssh_credential_resolutions(
             .rows_affected;
     }
 
-    let mut reassigned = 0u64;
-    for (to, cred_ids) in creds_by_assignee {
-        reassigned += SshCredential::update_many()
-            .col_expr(ssh_credential::Column::OwnerKeyId, Expr::value(Some(to)))
-            .col_expr(ssh_credential::Column::UpdatedAt, Expr::value(now))
-            .filter(ssh_credential::Column::Id.is_in(cred_ids))
-            .exec(txn)
-            .await?
-            .rows_affected;
-    }
+    let reassigned = reassign_owner::<SshCredential>(
+        txn,
+        now,
+        ssh_credential::Column::Id,
+        ssh_credential::Column::OwnerKeyId,
+        ssh_credential::Column::UpdatedAt,
+        creds_by_assignee,
+    )
+    .await?;
 
     Ok((deleted, reassigned))
 }
