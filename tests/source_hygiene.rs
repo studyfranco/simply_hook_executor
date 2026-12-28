@@ -1540,10 +1540,13 @@ fn retired_rust_dependencies_are_absent_from_sources() {
 
 fn advisory_suppression_violations(relative: &str, source: &str) -> Vec<String> {
     // Allowlist strictly the single uncompiled cargo#10801 / sea-orm 2.0.4 weak edge advisory
-    // in the three authorized CI/pre-push audit entrypoints.
+    // in the four authorized CI/pre-push/E2E audit entrypoints.
     let sanitized = if matches!(
         relative,
-        ".forgejo/workflows/ci-audit.yml" | ".github/workflows/ci.yml" | "scripts/pre_push.sh"
+        ".forgejo/workflows/ci-audit.yml"
+            | ".github/workflows/ci.yml"
+            | "scripts/pre_push.sh"
+            | "scripts/test_e2e.sh"
     ) {
         let allowed_flag = regex(r"(?im)--ignore[ \t]+RUSTSEC-2026-0543(?:[ \t]+|$)");
         allowed_flag.replace_all(source, " ").into_owned()
@@ -1599,6 +1602,7 @@ fn advisory_suppression_check_rejects_toml_and_cli_bypasses() {
         ".forgejo/workflows/ci-audit.yml",
         ".github/workflows/ci.yml",
         "scripts/pre_push.sh",
+        "scripts/test_e2e.sh",
     ] {
         assert_eq!(
             advisory_suppression_violations(
