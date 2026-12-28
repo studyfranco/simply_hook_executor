@@ -28,7 +28,7 @@ cargo test | awk '
 cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 for banned in chrono arrow; do
     tree_cmd=(cargo tree --target all -i "$banned")
-    if tree_out="$("${tree_cmd[@]}" 2>&1)"; then
+    if tree_out="$(CARGO_TERM_COLOR=never "${tree_cmd[@]}" 2>&1)"; then
         if [[ "$tree_out" != *"warning: nothing to print."* ]] || grep -Eq "^${banned} v" <<< "$tree_out"; then
             echo "${banned} must not appear in compiled dependency graph:" >&2
             printf '%s\n' "$tree_out" >&2
