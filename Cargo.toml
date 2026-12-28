@@ -16,7 +16,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 # All three SQL drivers stay enabled on purpose: AGENT.MD requires the codebase to remain
 # SQL-agnostic and PostgreSQL-ready, even though SQLite is the zero-config default.
-sea-orm = { version = "2", default-features = false, features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-uuid", "with-json", "with-time", "schema-sync", "sqlite-use-returning-for-3_35"] }
+sea-orm = { version = "2", default-features = false, features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-uuid", "with-time", "schema-sync", "sqlite-use-returning-for-3_35"] }
 sea-schema = { version = "0.18", default-features = false, features = ["discovery", "probe", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
 async-trait = "0.1"
 ipnet = "2"
@@ -42,7 +42,7 @@ log = "0.4"
 # plaintext to recompute a signature, so — unlike `key_hash` — it cannot be hashed. XChaCha20-Poly1305
 # (pure Rust, no C toolchain) keeps a database-only compromise from yielding forgeable signatures.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom"] }
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa"] }
 
 [dev-dependencies]
 # `ServiceExt::oneshot`, used to drive the real router in integration tests without binding a port.
@@ -85,8 +85,3 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(unix)'.dev-dependencies]
 # Test fixture for the real session boundary without the util-linux setsid executable.
 rustix = { version = "1", features = ["fs", "process"] }
-
-[patch.crates-io]
-# Keep the audited lockfile free of unused optional and alternate-target dependencies.
-sea-orm = { path = "vendor/sea-orm" }
-russh-util = { path = "vendor/russh-util" }

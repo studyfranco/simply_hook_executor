@@ -2304,7 +2304,7 @@ PYEOF
     head -c 6291456 /dev/zero | tr '\0' 'w' > "$WORK_DIR/pad_over.txt"
     jq -nc --rawfile p "$WORK_DIR/pad_over.txt" '{parameters:{marker:"over"},padding:$p}' > "$WORK_DIR/over_body.json"
     signed_file_call POST "$BIG_PATH" "$WORK_DIR/over_body.json" "$BIG_SECRET" "$BIG_AUTH"
-    check "400" "a payload over the buffer limit is refused"
+    check "413" "a payload over the buffer limit is refused"
     check_true '.error | contains("too large")' "the refusal explains why"
 
     # A large parameter value survives the trip into the child's environment. Held to 64 KiB:

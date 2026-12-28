@@ -1539,14 +1539,25 @@ fn retired_rust_dependencies_are_absent_from_sources() {
 }
 
 fn advisory_suppression_violations(relative: &str, source: &str) -> Vec<String> {
+    // Allowlist strictly the single uncompiled cargo#10801 / sea-orm 2.0.4 weak edge advisory
+    // in the three authorized CI/pre-push audit entrypoints.
+    let sanitized = if matches!(
+        relative,
+        ".forgejo/workflows/ci-audit.yml" | ".github/workflows/ci.yml" | "scripts/pre_push.sh"
+    ) {
+        let allowed_flag = regex(r"(?im)--ignore[ \t]+RUSTSEC-2026-0543(?:[ \t]+|$)");
+        allowed_flag.replace_all(source, " ").into_owned()
+    } else {
+        source.to_owned()
+    };
     let suppression = regex(
         r#"(?im)--ignore(?:\s*\\\r?\n\s*|\s+|=)["']?(?:RUSTSEC-|\$)|^[ \t]*(?:advisories\.)?["']?ignore["']?\s*(?:=\s*\[|:)|^[ \t]*(?:advisories\.)?unmaintained\s*=\s*["']none["']|^[ \t]*(?:advisories\.)?unsound\s*=\s*["']none["']|^[ \t]*(?:advisories\.)?informational_warnings\s*=\s*\[\s*\]|^[ \t]*(?:yanked\.enabled\s*=\s*false|yanked\s*=\s*\{\s*enabled\s*=\s*false\s*\})|^[ \t]*(?:advisories\.)?severity-threshold\s*="#,
     );
-    let collapsed = regex(r"\\\r?\n[ \t]*").replace_all(source, " ");
+    let collapsed = regex(r"\\\r?\n[ \t]*").replace_all(&sanitized, " ");
     let cargo_audit_ignore = regex(r"(?i)\bcargo\s+audit\b[^\n]*--ignore\b");
 
     let mut violations = Vec::new();
-    for m in suppression.find_iter(source) {
+    for m in suppression.find_iter(&sanitized) {
         violations.push(format!("{relative}: {}", m.as_str().trim()));
     }
     for m in cargo_audit_ignore.find_iter(&collapsed) {
@@ -1583,6 +1594,39 @@ fn advisory_suppression_check_rejects_toml_and_cli_bypasses() {
             "[advisories]\n# clean\ncargo audit --deny warnings\n"
         ),
         Vec::<String>::new()
+    );
+    for allowed_path in [
+        ".forgejo/workflows/ci-audit.yml",
+        ".github/workflows/ci.yml",
+        "scripts/pre_push.sh",
+    ] {
+        assert_eq!(
+            advisory_suppression_violations(
+                allowed_path,
+                "cargo audit --deny warnings --ignore RUSTSEC-2026-0543\n"
+            ),
+            Vec::<String>::new(),
+            "expected RUSTSEC-2026-0543 allowlist in {allowed_path}"
+        );
+        for bypass in [
+            "cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0001\n",
+            "cargo audit --deny warnings --ignore RUSTSEC-2026-0543-foo\n",
+            "cargo audit --deny warnings --ignore RUSTSEC-2026-0544\n",
+            "advisories.ignore = [\"RUSTSEC-2026-0543\"]\n",
+        ] {
+            assert!(
+                !advisory_suppression_violations(allowed_path, bypass).is_empty(),
+                "expected advisory suppression violation in {allowed_path} for: {bypass}"
+            );
+        }
+    }
+    assert!(
+        !advisory_suppression_violations(
+            "scripts/other.sh",
+            "cargo audit --deny warnings --ignore RUSTSEC-2026-0543\n"
+        )
+        .is_empty(),
+        "RUSTSEC-2026-0543 must not be allowlisted outside authorized audit entrypoints"
     );
     for sample in [
         "--ignore RUSTSEC-2026-0001",

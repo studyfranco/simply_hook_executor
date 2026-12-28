@@ -87,15 +87,14 @@ async fn spawn_test_server(expected_password: &str) -> (u16, String) {
         .expect("Ed25519 key generation succeeds");
     let fingerprint = host_key.fingerprint(HashAlg::Sha256).to_string();
 
-    let config = Arc::new(server::Config {
-        // Real OpenSSH-scale rejection delays would make the auth-failure tests below needlessly
-        // slow; this is a loopback test server, not a production target defending against timing
-        // side channels.
-        auth_rejection_time: Duration::from_millis(20),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    // Real OpenSSH-scale rejection delays would make the auth-failure tests below needlessly
+    // slow; this is a loopback test server, not a production target defending against timing
+    // side channels.
+    let mut config = server::Config::default();
+    config.auth_rejection_time = Duration::from_millis(20);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config.keys = vec![host_key];
+    let config = Arc::new(config);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

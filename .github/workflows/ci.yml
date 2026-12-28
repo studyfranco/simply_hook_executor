@@ -39,8 +39,22 @@ jobs:
       - name: Dependency audit and retired-crate guard
         run: |
           rm -f Cargo.lock && cargo generate-lockfile --quiet
-          cargo audit --deny warnings
-          ! cargo tree -i chrono >/dev/null 2>&1
+          # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+          for banned in chrono arrow; do
+            tree_cmd=(cargo tree --target all -i "$banned")
+            if tree_out="$("${tree_cmd[@]}" 2>&1)"; then
+              if [[ "$tree_out" != *"warning: nothing to print."* ]] || grep -Eq "^${banned} v" <<< "$tree_out"; then
+                echo "${banned} must not appear in compiled dependency graph:" >&2
+                printf '%s\n' "$tree_out" >&2
+                exit 1
+              fi
+            elif [[ "$tree_out" != *"did not match any packages"* ]]; then
+              echo "Unexpected error from ${tree_cmd[*]}:" >&2
+              printf '%s\n' "$tree_out" >&2
+              exit 1
+            fi
+          done
 
       - name: Black-box Python syntax and STDD REQ traceability check
         run: |

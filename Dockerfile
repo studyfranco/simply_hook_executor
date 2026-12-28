@@ -5,7 +5,6 @@ WORKDIR /app
 
 # Copy the source code
 COPY Cargo.toml ./
-COPY vendor vendor
 COPY src src
 COPY static static
 
