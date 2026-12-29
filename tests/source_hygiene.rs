@@ -2134,3 +2134,35 @@ fn documentation_hygiene_rejects_working_reports_and_unindexed_docs() {
     );
     assert_eq!(missing, vec!["contracts/ORPHAN.md"]);
 }
+
+#[test]
+fn all_audit_gates_enforce_uncompiled_chrono_and_arrow_guards() {
+    for gate in [
+        ".forgejo/workflows/ci-audit.yml",
+        ".github/workflows/ci.yml",
+        "scripts/pre_push.sh",
+        "scripts/test_e2e.sh",
+    ] {
+        let source = read(gate);
+        for needle in [
+            "[ -f Cargo.lock ] || cargo generate-lockfile --quiet",
+            "check_uncompiled()",
+            "CARGO_TERM_COLOR=never",
+            "warning: nothing to print.",
+            "did not match any packages",
+            "cargo tree --prefix none --format '{p}' --target all -i chrono",
+            "cargo tree --prefix none --format '{p}' --target all -i arrow",
+            "cargo audit --deny warnings --ignore RUSTSEC-2026-0543",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{gate} must contain standardized guard token: {needle}"
+            );
+        }
+        assert!(
+            !source.contains("2>&1)\"; then\n              if [[ \"$tree_out\"")
+                && !source.contains("\"${tree_cmd[@]}\" 2>&1"),
+            "{gate} must keep stdout and stderr separated when inspecting cargo tree"
+        );
+    }
+}

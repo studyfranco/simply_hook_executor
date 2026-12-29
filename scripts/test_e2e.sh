@@ -522,26 +522,41 @@ fi
 log "cargo update succeeded."
 
 log "Running cargo audit in $PROJECT_ROOT ..."
+(cd "$PROJECT_ROOT" && { [ -f Cargo.lock ] || cargo generate-lockfile --quiet; })
+check_uncompiled() {
+    local label="$1"; shift
+    local out err_file err rc
+    err_file="$(mktemp)"
+    if out="$(cd "$PROJECT_ROOT" && CARGO_TERM_COLOR=never "$@" 2>"$err_file")"; then
+        err="$(cat "$err_file")"
+        rm -f -- "$err_file"
+        if [[ -n "$out" ]]; then
+            err "Forbidden dependency '${label}' detected in dependency tree:"
+            printf '%s\n' "$out" >&2
+            exit 1
+        fi
+        if [[ "$err" != *"warning: nothing to print."* ]]; then
+            err "Unexpected empty output from '$*' (stderr: $err)"
+            exit 1
+        fi
+    else
+        rc=$?
+        err="$(cat "$err_file")"
+        rm -f -- "$err_file"
+        if [[ "$rc" -ne 101 || "$err" != *"did not match any packages"* ]]; then
+            err "Unexpected '$*' failure (exit $rc): $err"
+            exit 1
+        fi
+    fi
+}
+check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
+check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
 # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
 if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings --ignore RUSTSEC-2026-0543 >"$WORK_DIR/cargo_audit.log" 2>&1); then
     err "cargo audit detected vulnerabilities or failed:"
     cat "$WORK_DIR/cargo_audit.log" >&2
     exit 1
 fi
-for banned in chrono arrow; do
-    tree_cmd=(cargo tree --target all -i "$banned")
-    if tree_out="$(cd "$PROJECT_ROOT" && CARGO_TERM_COLOR=never "${tree_cmd[@]}" 2>&1)"; then
-        if [[ "$tree_out" != *"warning: nothing to print."* ]] || grep -Eq "^${banned} v" <<< "$tree_out"; then
-            err "${banned} must not appear in compiled dependency graph:"
-            printf '%s\n' "$tree_out" >&2
-            exit 1
-        fi
-    elif [[ "$tree_out" != *"did not match any packages"* ]]; then
-        err "Unexpected error from ${tree_cmd[*]}:"
-        printf '%s\n' "$tree_out" >&2
-        exit 1
-    fi
-done
 log "cargo audit passed cleanly."
 
 # ── Build & start ────────────────────────────────────────────────────────────
