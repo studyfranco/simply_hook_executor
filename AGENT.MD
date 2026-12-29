@@ -798,7 +798,7 @@ Four things can ship broken while every other gate passes green, because no othe
 
 `scripts/test_e2e.sh` and `scripts/verify_convergence.sh` both assert their working directory before doing anything else. Run from the wrong place they do not fail loudly — they silently exercise something else, or skip work and report a green run over checks that never executed. Each asserts twice: the directory basename, which catches an inherited `cd`, and a list of marker files, which catches a directory carrying the right name without being this checkout.
 
-`scripts/test_e2e.sh` and all GitHub CI/CD workflows (`ci.yml`, `docker-publish.yml`, `release-latest.yml`) strictly enforce:
+`scripts/test_e2e.sh` and all GitHub CI/CD workflows (`ci.yml`, `docker-publish.yml`) strictly enforce:
 - Dependency currency via `cargo update` (logging failures loudly).
 - Run `./scripts/pre_push.sh` before pushing. To enable the repository's `.githooks/pre-push` hook, run `git config core.hooksPath .githooks` in this checkout.
 - The pre-push gate checks formatting, Clippy with warnings denied, the test suite with zero failed or ignored tests, `cargo audit --deny warnings`, and Bash syntax for the E2E harness.
