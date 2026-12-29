@@ -149,6 +149,11 @@ print_response_body() {
         echo -e "$(ts)          ${DIM}(empty body)${RESET}" >&2
         return
     fi
+    local body_len="${#RESP_BODY}"
+    if [ "$body_len" -gt 16384 ]; then
+        echo -e "$(ts)          ${DIM}(body omitted from log: ${body_len} bytes)${RESET}" >&2
+        return
+    fi
     local formatted
     if formatted=$(echo "$RESP_BODY" | jq . 2>/dev/null); then
         while IFS= read -r line; do
