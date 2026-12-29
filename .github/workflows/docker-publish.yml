@@ -70,13 +70,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Normalize image name
+        id: image
+        env:
+          RAW_IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          name="$(printf '%s' "$RAW_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$name" =~ ^[a-z0-9._-]+(/[a-z0-9._-]+)+$ ]]; then
+            echo "Invalid image name format." >&2
+            exit 1
+          fi
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
 
       - name: Run full pre-push quality & test parity gate
         run: ./scripts/pre_push.sh
@@ -104,6 +117,19 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Normalize image name
+        id: image
+        env:
+          RAW_IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          name="$(printf '%s' "$RAW_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$name" =~ ^[a-z0-9._-]+(/[a-z0-9._-]+)+$ ]]; then
+            echo "Invalid image name format." >&2
+            exit 1
+          fi
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
 
       # Set up BuildKit Docker container builder to be able to build
       # multi-platform images and export cache
@@ -148,7 +174,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform.arch }}
-          outputs: type=image,"name=${{ needs.test.outputs.registry }}/${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,"name=${{ needs.test.outputs.registry }}/${{ steps.image.outputs.name }}",push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform.pair }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform.pair }}
 
@@ -194,13 +220,26 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
+      - name: Normalize image name
+        id: image
+        env:
+          RAW_IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          name="$(printf '%s' "$RAW_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$name" =~ ^[a-z0-9._-]+(/[a-z0-9._-]+)+$ ]]; then
+            echo "Invalid image name format." >&2
+            exit 1
+          fi
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ${{ needs.test.outputs.registry }}/${{ env.IMAGE_NAME }}
+          images: ${{ needs.test.outputs.registry }}/${{ steps.image.outputs.name }}
 
       # Login against GHCR or validated custom registry
       # https://github.com/docker/login-action
@@ -225,7 +264,7 @@ jobs:
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
           REGISTRY: ${{ needs.test.outputs.registry }}
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -242,7 +281,7 @@ jobs:
       - name: Inspect image
         env:
           REGISTRY: ${{ needs.test.outputs.registry }}
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
           IMAGE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${IMAGE_VERSION}"

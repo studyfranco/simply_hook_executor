@@ -29,14 +29,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect changed scopes
+        id: changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash scripts/ci-changes.sh
 
       - name: Poll GitHub Actions and collect full report
         env:
           GITHUB_CI_TOKEN: ${{ secrets.TOKEN_CI_GITHUB }}
           GITHUB_REPO: ${{ inputs.repo || vars.GITHUB_REPO || format('studyfranco/{0}', github.event.repository.name) }}
           GITHUB_SHA: ${{ inputs.sha || github.sha }}
-          GITHUB_MIN_RUNS: ${{ github.ref_type == 'tag' && '1' || '2' }}
+          GITHUB_MIN_RUNS: ${{ (github.ref_type == 'tag' || steps.changes.outputs.doc_only == 'true') && '1' || '2' }}
         run: |
           python3 -uB .forgejo/scripts/fetch_github_ci.py \
             --api-base https://api.github.com \

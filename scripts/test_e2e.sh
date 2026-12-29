@@ -551,6 +551,9 @@ check_uncompiled() {
 }
 check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
 check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
+check_uncompiled chrono-tz cargo tree --prefix none --format '{p}' --target all -i chrono-tz
+check_uncompiled sea-orm-migration cargo tree --prefix none --format '{p}' --target all -i sea-orm-migration
+check_uncompiled tokio-cron-scheduler cargo tree --prefix none --format '{p}' --target all -i tokio-cron-scheduler
 # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
 if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings --ignore RUSTSEC-2026-0543 >"$WORK_DIR/cargo_audit.log" 2>&1); then
     err "cargo audit detected vulnerabilities or failed:"

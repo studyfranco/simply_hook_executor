@@ -2152,6 +2152,9 @@ fn all_audit_gates_enforce_uncompiled_chrono_and_arrow_guards() {
             "did not match any packages",
             "cargo tree --prefix none --format '{p}' --target all -i chrono",
             "cargo tree --prefix none --format '{p}' --target all -i arrow",
+            "cargo tree --prefix none --format '{p}' --target all -i chrono-tz",
+            "cargo tree --prefix none --format '{p}' --target all -i sea-orm-migration",
+            "cargo tree --prefix none --format '{p}' --target all -i tokio-cron-scheduler",
             "cargo audit --deny warnings --ignore RUSTSEC-2026-0543",
         ] {
             assert!(
