@@ -66,6 +66,7 @@ async fn seed_hook_benchmark(db: &sea_orm::DatabaseConnection, master_id: Uuid) 
             ssh_target_id: Set(None),
             is_active: Set(true),
             disabled_reason: Set(None),
+            stdout_log_mode: Set(hook::StdoutLogMode::Full),
         }
         .insert(db)
         .await

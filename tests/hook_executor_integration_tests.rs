@@ -2792,6 +2792,7 @@ async fn run_as_user_migration_upgrades_an_existing_database() {
         ssh_target_id: Set(None),
         is_active: Set(true),
         disabled_reason: Set(None),
+        stdout_log_mode: Set(hook::StdoutLogMode::Full),
     }
     .insert(&db)
     .await
@@ -12640,4 +12641,148 @@ async fn assert_inclusive_audit_boundary(
         assert_eq!(rows.len(), 2, "both SQLite timestamp spellings must match");
         assert_eq!(rows[0]["timestamp"], rows[1]["timestamp"]);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdout_log_mode_redacted_returns_to_caller_and_blocks_override() {
+    use simply_hook_executor::entities::execution;
+
+    let dir = ScriptDir::new();
+    let secret = "SECRET_POD_TOKEN_9f3a8b";
+    let script = dir.write_script("ssp_secret_echo.sh", &format!("printf '%s' '{secret}'"));
+
+    let db = setup_test_db().await;
+    let app = create_app(test_state(&db));
+    let master = insert_key_full(&db, "Master", "0.0.0.0/0", KeyScopes::master()).await;
+
+    let default_resp = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/hooks",
+            &master.plaintext,
+            Some(json!({ "name": "ssp-default-full", "script_path": script })),
+        ),
+    )
+    .await;
+    assert_eq!(default_resp.status, StatusCode::OK);
+    assert_eq!(default_resp.json["stdout_log_mode"], "full");
+
+    let redacted_resp = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/hooks",
+            &master.plaintext,
+            Some(json!({
+                "name": "ssp-start-pod-redacted",
+                "script_path": script,
+                "stdout_log_mode": "redacted",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(redacted_resp.status, StatusCode::OK);
+    let redacted_id = redacted_resp.json["id"].as_str().expect("hook id");
+    assert_eq!(redacted_resp.json["stdout_log_mode"], "redacted");
+
+    let exec_resp = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/hooks/{redacted_id}/execute"),
+            &master.plaintext,
+            Some(json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(exec_resp.status, StatusCode::OK, "{}", exec_resp.raw);
+    assert_eq!(exec_resp.json["stdout"], secret);
+    let exec_uuid =
+        Uuid::parse_str(exec_resp.json["id"].as_str().expect("exec id")).expect("valid uuid");
+
+    let stored = execution::Entity::find_by_id(exec_uuid)
+        .one(&db)
+        .await
+        .expect("query execution")
+        .expect("execution row exists");
+    assert_eq!(stored.stdout, "[REDACTED]");
+    assert!(!stored.stdout.contains(secret));
+
+    let hist_resp = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/api/executions/{exec_uuid}"),
+            &master.plaintext,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(hist_resp.status, StatusCode::OK);
+    assert_eq!(hist_resp.json["stdout"], "[REDACTED]");
+
+    let override_resp = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/hooks/{redacted_id}/execute"),
+            &master.plaintext,
+            Some(json!({ "parameters": { "stdout_log_mode": "full" } })),
+        ),
+    )
+    .await;
+    assert_eq!(override_resp.status, StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdout_log_mode_disabled_clears_caller_and_history() {
+    use simply_hook_executor::entities::execution;
+
+    let dir = ScriptDir::new();
+    let script = dir.write_script("ssp_disabled.sh", "printf 'SECRET_DISABLED'");
+
+    let db = setup_test_db().await;
+    let app = create_app(test_state(&db));
+    let master = insert_key_full(&db, "Master", "0.0.0.0/0", KeyScopes::master()).await;
+
+    let disabled_resp = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/hooks",
+            &master.plaintext,
+            Some(json!({
+                "name": "ssp-start-pod-disabled",
+                "script_path": script,
+                "stdout_log_mode": "disabled",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(disabled_resp.status, StatusCode::OK);
+    let disabled_id = disabled_resp.json["id"].as_str().expect("hook id");
+
+    let exec_disabled = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/hooks/{disabled_id}/execute"),
+            &master.plaintext,
+            Some(json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(exec_disabled.status, StatusCode::OK);
+    assert_eq!(exec_disabled.json["stdout"], "");
+    let disabled_exec_uuid =
+        Uuid::parse_str(exec_disabled.json["id"].as_str().expect("exec id")).expect("valid uuid");
+    let stored_disabled = execution::Entity::find_by_id(disabled_exec_uuid)
+        .one(&db)
+        .await
+        .expect("query disabled execution")
+        .expect("disabled execution row exists");
+    assert_eq!(stored_disabled.stdout, "");
 }

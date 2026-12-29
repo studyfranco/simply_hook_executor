@@ -187,3 +187,18 @@ Then elevated cards use rgb(56, 62, 69) and border rgb(86, 91, 99)
 And @keyframes fadeIn animates opacity without transform
 And document.documentElement.scrollWidth <= window.innerWidth with zero console errors
 ```
+
+### REQ-016 Hook-Level `stdout_log_mode` Persistence & Redaction Policy
+Each hook configuration shall define `stdout_log_mode` (`"full"` | `"redacted"` | `"disabled"`, defaulting to `"full"`, never overridable by any invocation-time API parameter). In `"full"` mode, captured `stdout` is returned to the caller and persisted in `executions.stdout`. In `"redacted"` mode, captured `stdout` is returned to the authorized caller on the HTTP execute response, while `executions.stdout` persists strictly `"[REDACTED]"` and no tracing/log line emits `stdout`. In `"disabled"` mode, both `executions.stdout` and the HTTP response `stdout` are empty (`""`). Modifying `stdout_log_mode` via `PUT`/`PATCH /api/hooks/{id}` shall be treated as dispatch configuration (`guard_dispatch_configuration`). `stderr` remains separately governed and unaffected by `stdout_log_mode`.
+
+```gherkin
+Given a hook configured with stdout_log_mode="redacted" emitting a secret token on stdout
+When an authorized caller invokes POST /api/hooks/{id}/execute
+Then the HTTP response contains the secret token in stdout
+And GET /api/executions/{exec_id} and the executions database row store "[REDACTED]" instead of the secret
+And no tracing output contains the secret token
+When a hook is configured with stdout_log_mode="disabled"
+Then both the HTTP response stdout and the stored executions.stdout are ""
+When an invocation payload includes an unknown stdout_log_mode override field
+Then the server rejects the request with HTTP 400 and never relaxes the hook's configured mode
+```

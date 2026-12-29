@@ -82,6 +82,34 @@ pub enum HookExecutionType {
     Ssh,
 }
 
+/// Hook-level policy governing whether captured `stdout` is persisted in the execution history
+/// database and returned to the invoking caller.
+///
+/// Defined strictly on the hook configuration (never overridable by an invocation-time API flag —
+/// fail-closed). Stored as a plain string rather than a native database enum, matching
+/// [`AuthMode`] and [`HookExecutionType`], so the schema stays portable across
+/// SQLite/PostgreSQL/MySQL without vendor-specific DDL.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, EnumIter, DeriveActiveEnum, Serialize, Deserialize,
+)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::None)")]
+#[serde(rename_all = "lowercase")]
+pub enum StdoutLogMode {
+    /// **The default.** Persist full captured `stdout` in `executions.stdout` (truncated at
+    /// `MAX_OUTPUT_BYTES`) and return it in the HTTP response.
+    #[default]
+    #[sea_orm(string_value = "full")]
+    Full,
+    /// Return captured `stdout` in the HTTP response to the authorized caller, but persist
+    /// `"[REDACTED]"` in `executions.stdout` (and never log `stdout` in tracing output).
+    #[sea_orm(string_value = "redacted")]
+    Redacted,
+    /// Persist `""` in `executions.stdout` and return `""` to the caller as well (never log
+    /// `stdout` in tracing output).
+    #[sea_orm(string_value = "disabled")]
+    Disabled,
+}
+
 /// A single hook: a named, permission-guarded pointer to a local executable.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "hooks")]
@@ -204,6 +232,8 @@ pub struct Model {
     /// Human-readable explanation if this hook is deactivated.
     #[sea_orm(column_type = "Text", nullable)]
     pub disabled_reason: Option<String>,
+    /// Hook-level `stdout` persistence/redaction policy. See [`StdoutLogMode`].
+    pub stdout_log_mode: StdoutLogMode,
 }
 
 /// Relations from `hooks` to other entities.

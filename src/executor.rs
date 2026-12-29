@@ -1245,13 +1245,36 @@ pub(crate) fn elapsed_ms(started: Instant) -> i32 {
 /// Order of operations is deliberate: validate the script, *then* reserve a concurrency slot,
 /// then execute. A hook with a broken `script_path` therefore cannot consume a caller's execution
 /// budget, and the permit is held until the sub-process has fully exited.
+/// Persisted `stdout` placeholder when a hook runs with `stdout_log_mode = "redacted"`.
+pub const REDACTED_STDOUT_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Result of executing a hook: the persisted database record (with `stdout` sanitized according
+/// to the hook's `stdout_log_mode`) plus the `caller_stdout` returned on the HTTP response.
+pub struct ExecuteHookResult {
+    /// Execution row as inserted into the database.
+    pub record: execution::Model,
+    /// Standard output returned to the authorized caller on the HTTP execute response.
+    pub caller_stdout: String,
+}
+
+/// Splits raw captured `stdout` into `(persisted_stdout, caller_stdout)` according to the hook's
+/// configured [`hook::StdoutLogMode`].
+#[must_use]
+pub fn apply_stdout_log_mode(mode: hook::StdoutLogMode, raw_stdout: String) -> (String, String) {
+    match mode {
+        hook::StdoutLogMode::Full => (raw_stdout.clone(), raw_stdout),
+        hook::StdoutLogMode::Redacted => (REDACTED_STDOUT_PLACEHOLDER.to_owned(), raw_stdout),
+        hook::StdoutLogMode::Disabled => (String::new(), String::new()),
+    }
+}
+
 pub(crate) async fn execute_hook(
     state: &AppState,
     hook: &hook::Model,
     key: Option<&api_key::Model>,
     resolved: &ResolvedParameters,
     caller_ip: std::net::IpAddr,
-) -> Result<execution::Model, AppError> {
+) -> Result<ExecuteHookResult, AppError> {
     if !hook.is_active {
         let reason = hook
             .disabled_reason
@@ -1359,13 +1382,28 @@ pub(crate) async fn execute_hook(
         "Hook execution finished"
     );
 
+    persist_execution_record(state, hook, key, resolved, caller_ip, started_at, outcome).await
+}
+
+async fn persist_execution_record(
+    state: &AppState,
+    hook: &hook::Model,
+    key: Option<&api_key::Model>,
+    resolved: &ResolvedParameters,
+    caller_ip: std::net::IpAddr,
+    started_at: time::PrimitiveDateTime,
+    outcome: ExecutionOutcome,
+) -> Result<ExecuteHookResult, AppError> {
+    let (persisted_stdout, caller_stdout) =
+        apply_stdout_log_mode(hook.stdout_log_mode, outcome.stdout);
+
     let record = execution::ActiveModel {
         id: Set(Uuid::new_v4()),
         hook_id: Set(hook.id),
         api_key_id: Set(key.map(|k| k.id)),
         status: Set(outcome.status),
         exit_code: Set(outcome.exit_code),
-        stdout: Set(outcome.stdout),
+        stdout: Set(persisted_stdout),
         stderr: Set(outcome.stderr),
         parameters_json: Set(resolved.to_json_string()),
         duration_ms: Set(outcome.duration_ms),
@@ -1373,7 +1411,11 @@ pub(crate) async fn execute_hook(
         caller_ip: Set(caller_ip.to_string()),
     };
 
-    Ok(record.insert(&state.db).await?)
+    let inserted = record.insert(&state.db).await?;
+    Ok(ExecuteHookResult {
+        record: inserted,
+        caller_stdout,
+    })
 }
 
 #[cfg(test)]
@@ -1519,6 +1561,7 @@ mod tests {
             ssh_target_id: None,
             is_active: true,
             disabled_reason: None,
+            stdout_log_mode: hook::StdoutLogMode::Full,
         }
     }
 
@@ -1947,5 +1990,26 @@ mod tests {
         };
         assert_eq!(resolved.to_json_string(), r#"{"a":"1"}"#);
         assert_eq!(ResolvedParameters::default().to_json_string(), "{}");
+    }
+
+    #[test]
+    fn apply_stdout_log_mode_enforces_each_policy() {
+        let secret = "ssp-secret-token-123".to_owned();
+        assert_eq!(
+            apply_stdout_log_mode(hook::StdoutLogMode::Full, secret.clone()),
+            (secret.clone(), secret.clone())
+        );
+        assert_eq!(
+            apply_stdout_log_mode(hook::StdoutLogMode::Redacted, secret.clone()),
+            (REDACTED_STDOUT_PLACEHOLDER.to_owned(), secret)
+        );
+        assert_eq!(
+            apply_stdout_log_mode(hook::StdoutLogMode::Redacted, String::new()),
+            (REDACTED_STDOUT_PLACEHOLDER.to_owned(), String::new())
+        );
+        assert_eq!(
+            apply_stdout_log_mode(hook::StdoutLogMode::Disabled, "secret".to_owned()),
+            (String::new(), String::new())
+        );
     }
 }

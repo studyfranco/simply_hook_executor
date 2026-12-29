@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::entities::{
     api_key, api_key_hook_permission, hook, hook::AuthMode, hook::HookExecutionType,
-    hook_parameter, prelude::*,
+    hook::StdoutLogMode, hook_parameter, prelude::*,
 };
 use crate::error::AppError;
 use crate::executor;
@@ -109,6 +109,8 @@ pub struct CreateHookPayload {
     pub ssh_target_id: Option<Uuid>,
     /// Whether the hook is active upon creation. Defaults to `true`.
     pub is_active: Option<bool>,
+    /// Hook-level `stdout` persistence/redaction policy. Defaults to [`StdoutLogMode::Full`].
+    pub stdout_log_mode: Option<StdoutLogMode>,
 }
 
 /// Payload for updating a hook. Every field is optional; omitted fields are left untouched.
@@ -178,6 +180,10 @@ pub struct UpdateHookPayload {
     pub ssh_target_id: Option<Uuid>,
     /// Explicitly activate (`true`) or deactivate (`false`) this hook.
     pub is_active: Option<bool>,
+    /// New hook-level `stdout` persistence/redaction policy. Omitting the field leaves the
+    /// current mode untouched. Treated as dispatch configuration (`guard_dispatch_configuration`)
+    /// so a caller without full dispatch authority cannot weaken redaction.
+    pub stdout_log_mode: Option<StdoutLogMode>,
 }
 
 /// Flags serialized as top-level fields on the enclosing response.
@@ -260,6 +266,8 @@ pub struct HookDetail {
     pub is_active: bool,
     /// Human-readable explanation if this hook is deactivated.
     pub disabled_reason: Option<String>,
+    /// Hook-level `stdout` persistence/redaction policy.
+    pub stdout_log_mode: StdoutLogMode,
     /// The path a caller — keyed, or keyless per [`HookDetail::auth_mode`] — invokes this hook at:
     /// `/webhook/{name}`. Computed from the hook's own name, never stored, so a rename is reflected
     /// immediately rather than needing a migration to backfill a denormalized copy.
@@ -342,6 +350,7 @@ pub(crate) fn build_hook_detail_from_parts(
         ssh_target_id: model.ssh_target_id,
         is_active: model.is_active,
         disabled_reason: model.disabled_reason,
+        stdout_log_mode: model.stdout_log_mode,
         webhook_path,
     }
 }
@@ -643,6 +652,7 @@ pub(crate) async fn create_hook(
         } else {
             None
         }),
+        stdout_log_mode: Set(payload.stdout_log_mode.unwrap_or_default()),
     };
 
     let (created, parameters) =
@@ -938,7 +948,8 @@ async fn authorize_hook_update(
         || payload.run_as_user.is_some()
         || payload.args_template.is_some()
         || payload.execution_type.is_some()
-        || payload.ssh_target_id.is_some();
+        || payload.ssh_target_id.is_some()
+        || payload.stdout_log_mode.is_some();
     if touches_dispatch_configuration {
         guard_dispatch_configuration(&state.db, key, model).await?;
     }
@@ -1130,6 +1141,10 @@ fn apply_hook_update(
     if let Some(args) = payload.args_template {
         changes.push("args_template".to_owned());
         active.args_template = Set(non_empty(args));
+    }
+    if let Some(mode) = payload.stdout_log_mode {
+        changes.push(format!("stdout_log_mode={mode:?}"));
+        active.stdout_log_mode = Set(mode);
     }
     if payload.execution_type.is_some() || payload.ssh_target_id.is_some() {
         changes.push(format!(

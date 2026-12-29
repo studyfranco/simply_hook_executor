@@ -594,6 +594,14 @@
                             <option value="SSH">Remote SSH Server</option>
                         </select>
                     </div>
+                    <div class="form-group">
+                        <label for="edit-hook-stdout-log-mode">Stdout Log Policy</label>
+                        <select id="edit-hook-stdout-log-mode" class="input-field select-field">
+                            <option value="full">Full (persist &amp; return)</option>
+                            <option value="redacted">Redacted (return, store [REDACTED])</option>
+                            <option value="disabled">Disabled (empty in DB &amp; response)</option>
+                        </select>
+                    </div>
                     <div class="form-group col-span-2 hidden" id="edit-hook-ssh-target-group">
                         <label for="edit-hook-ssh-target">SSH Target <span>*</span></label>
                         <select id="edit-hook-ssh-target" class="input-field select-field">

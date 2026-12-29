@@ -179,6 +179,7 @@ Declares a new hook, optionally with its parameter contract, in one request.
   | `execution_type` | `Option<HookExecutionType>` | no | `"LOCAL"` | Execution target mode (`"LOCAL" \| "SSH"`). |
   | `ssh_target_id` | `Option<Uuid>` | required iff `execution_type = "SSH"` | `null` | Target SSH host ID. Ignored (`null` stored) when `execution_type = "LOCAL"`. |
   | `is_active` | `Option<bool>` | no | `true` | Whether the hook is active upon creation. |
+  | `stdout_log_mode` | `Option<StdoutLogMode>` | no | `"full"` | Hook-level `stdout` persistence/redaction policy (`"full" \| "redacted" \| "disabled"`). `stderr` is unaffected and remains separately captured. |
 
   `ParameterInput`: `{ param_key: String (must match [A-Za-z_][A-Za-z0-9_]*), description: Option<String>, default_value: Option<String>, is_required: Option<bool> (default true) }`.
 
@@ -267,6 +268,7 @@ is already optional under either verb).
   | `execution_type` | `Option<HookExecutionType>` | New execution mode (`"LOCAL" \| "SSH"`) — dispatch configuration. Switching to `"LOCAL"` clears `ssh_target_id`. |
   | `ssh_target_id` | `Option<Uuid>` | New SSH target ID (consulted when effective `execution_type = "SSH"`) — dispatch configuration. |
   | `is_active` | `Option<bool>` | Explicitly activate (`true`) or deactivate (`false`) the hook. |
+  | `stdout_log_mode` | `Option<StdoutLogMode>` | New `stdout` persistence/redaction policy (`"full" \| "redacted" \| "disabled"`) — dispatch configuration. Cannot be overridden by any invocation-time API parameter. |
 
 - **Response `200 OK`** — `HookDetail`.
 - **Errors:** `400` invalid field value or a template now referencing an undeclared parameter; `403`
@@ -1006,6 +1008,7 @@ Returned by every hook-CRUD endpoint (`create_hook`, `list_hooks`, `get_hook`, `
 | `ssh_target_id` | `Option<Uuid>` | Remote SSH target ID when `execution_type = "SSH"`, or `null`. |
 | `is_active` | `bool` | Whether this hook is active and permitted to run. |
 | `disabled_reason` | `Option<String>` | Explanation when deactivated, or `null`. |
+| `stdout_log_mode` | `StdoutLogMode` | `"full" \| "redacted" \| "disabled"` — hook-level `stdout` persistence/redaction policy (`stderr` remains separate). |
 | `webhook_path` | `String` | `/webhook/{percent-encoded name}` — computed fresh from the hook's current name on every response, never stored. A *path*, not a full URL (this server cannot reliably know its own externally-visible scheme/host behind a reverse proxy). |
 
 ### Enums

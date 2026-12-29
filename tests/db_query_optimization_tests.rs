@@ -87,6 +87,7 @@ async fn list_hooks_batch_loads_parameters_and_permissions() {
             ssh_target_id: Set(None),
             is_active: Set(true),
             disabled_reason: Set(None),
+            stdout_log_mode: Set(hook::StdoutLogMode::Full),
         }
         .insert(&db)
         .await
@@ -214,6 +215,7 @@ async fn list_api_keys_batch_loads_permissions() {
         ssh_target_id: Set(None),
         is_active: Set(true),
         disabled_reason: Set(None),
+        stdout_log_mode: Set(hook::StdoutLogMode::Full),
     }
     .insert(&db)
     .await

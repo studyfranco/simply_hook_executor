@@ -1584,3 +1584,91 @@ class ApiBlackboxTests(unittest.TestCase):
             ):
                 if k_id:
                     master.request("DELETE", f"/api/keys/{k_id}")
+
+    @req("REQ-016")
+    def test_req016_hook_stdout_log_mode_policy(self):
+        """REQ-016: Hook-level stdout_log_mode redacts/disables history without caller override."""
+        master = self.make_client(self.cfg.master_key, self.cfg.master_secret)
+        secret_token = "BLACKBOX_SECRET_STDOUT_42a1"
+        script_path = self.write_script(
+            "req016_stdout_secret.sh",
+            f"#!/bin/sh\nprintf '%s' '{secret_token}'\n",
+        )
+        created_ids = []
+        try:
+            # Default is full
+            full_hook = master.json_request(
+                "POST",
+                "/api/hooks",
+                {"name": self.unique("req016_full"), "script_path": script_path},
+                expected_status=(200, 201),
+            )
+            created_ids.append(full_hook["id"])
+            self.assertEqual(full_hook.get("stdout_log_mode"), "full")
+
+            # Redacted: caller receives stdout, history stores [REDACTED]
+            redacted_hook = master.json_request(
+                "POST",
+                "/api/hooks",
+                {
+                    "name": self.unique("req016_redacted"),
+                    "script_path": script_path,
+                    "stdout_log_mode": "redacted",
+                },
+                expected_status=(200, 201),
+            )
+            created_ids.append(redacted_hook["id"])
+            self.assertEqual(redacted_hook.get("stdout_log_mode"), "redacted")
+
+            exec_redacted = master.json_request(
+                "POST",
+                f"/api/hooks/{redacted_hook['id']}/execute",
+                {},
+                expected_status=200,
+            )
+            self.assertEqual(exec_redacted.get("stdout"), secret_token)
+            stored_redacted = master.json_request(
+                "GET",
+                f"/api/executions/{exec_redacted['id']}",
+                expected_status=200,
+            )
+            self.assertEqual(stored_redacted.get("stdout"), "[REDACTED]")
+            self.assertNotIn(secret_token, stored_redacted.get("stdout", ""))
+
+            # Caller override attempt is rejected
+            override_status, _ = master.request(
+                "POST",
+                f"/api/hooks/{redacted_hook['id']}/execute",
+                {"parameters": {"stdout_log_mode": "full"}},
+            )
+            self.assertEqual(override_status, 400)
+
+            # Disabled: caller and history both get empty stdout
+            disabled_hook = master.json_request(
+                "POST",
+                "/api/hooks",
+                {
+                    "name": self.unique("req016_disabled"),
+                    "script_path": script_path,
+                    "stdout_log_mode": "disabled",
+                },
+                expected_status=(200, 201),
+            )
+            created_ids.append(disabled_hook["id"])
+            exec_disabled = master.json_request(
+                "POST",
+                f"/api/hooks/{disabled_hook['id']}/execute",
+                {},
+                expected_status=200,
+            )
+            self.assertEqual(exec_disabled.get("stdout"), "")
+            stored_disabled = master.json_request(
+                "GET",
+                f"/api/executions/{exec_disabled['id']}",
+                expected_status=200,
+            )
+            self.assertEqual(stored_disabled.get("stdout"), "")
+        finally:
+            for hid in created_ids:
+                master.request("DELETE", f"/api/hooks/{hid}")
+

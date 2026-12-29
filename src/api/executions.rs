@@ -153,14 +153,16 @@ pub(crate) async fn run_hook_request(
         )));
     }
 
-    let record =
+    let result =
         executor::execute_hook(&state, &hook_model, key.as_ref(), &resolved, caller_ip).await?;
     let api_key_name = key.as_ref().map(|k| k.name.clone());
+    let mut view = ExecutionView::new(result.record, hook_model.name, api_key_name);
+    view.stdout = result.caller_stdout;
 
     // `200 OK` reports that the *request* was carried out; whether the script itself succeeded is
     // the `status`/`exit_code` in the body. A non-zero script exit is a legitimate, fully-recorded
     // outcome, not an HTTP-level failure.
-    Ok(Json(ExecutionView::new(record, hook_model.name, api_key_name)).into_response())
+    Ok(Json(view).into_response())
 }
 
 /// Handles `POST /api/hooks/{identifier}/execute` — runs a hook and returns its recorded outcome.

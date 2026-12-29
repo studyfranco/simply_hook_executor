@@ -1803,6 +1803,7 @@ class HookExecutorClient {
         document.getElementById('edit-hook-name').value = h ? h.name : '';
         document.getElementById('edit-hook-script-path').value = h ? h.script_path : '';
         document.getElementById('edit-hook-args-template').value = h ? (h.args_template || '') : '';
+        document.getElementById('edit-hook-stdout-log-mode').value = h ? (h.stdout_log_mode || 'full') : 'full';
         document.getElementById('edit-hook-timeout').value = h ? h.default_timeout_seconds : 30;
         document.getElementById('edit-hook-run-as-user').value = h ? (h.run_as_user || '') : '';
         document.getElementById('edit-hook-description').value = h ? (h.description || '') : '';
@@ -1858,6 +1859,7 @@ class HookExecutorClient {
             run_as_user: document.getElementById('edit-hook-run-as-user').value.trim(),
             description: document.getElementById('edit-hook-description').value,
             args_template: document.getElementById('edit-hook-args-template').value,
+            stdout_log_mode: document.getElementById('edit-hook-stdout-log-mode').value || 'full',
             sample_payload_json: samplePayloadJson,
             ...this.collectHookAuthPayload(forCreate)
         };

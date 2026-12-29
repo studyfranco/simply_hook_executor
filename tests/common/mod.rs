@@ -640,6 +640,7 @@ pub async fn insert_hook_full(
         ssh_target_id: Set(None),
         is_active: Set(true),
         disabled_reason: Set(None),
+        stdout_log_mode: Set(hook::StdoutLogMode::Full),
     }
     .insert(db)
     .await
@@ -692,6 +693,7 @@ pub async fn insert_hook_deleted_days_ago(
         ssh_target_id: Set(None),
         is_active: Set(true),
         disabled_reason: Set(None),
+        stdout_log_mode: Set(hook::StdoutLogMode::Full),
     }
     .insert(db)
     .await
